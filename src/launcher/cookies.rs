@@ -2,15 +2,16 @@
 //
 // Browser cookie import:
 //   - Firefox   : plaintext SQLite (`cookies.sqlite`, table `moz_cookies`).
-//   - Chrome / Edge / Brave (Windows) : encrypted SQLite (`Network/Cookies`),
+//   - Chrome / Edge / Brave / Opera / Opera GX (Windows) : encrypted SQLite (`Network/Cookies`),
 //     AES-256-GCM `v10` cookies decrypted with the master key from `Local State`,
 //     legacy (no prefix) cookies via DPAPI. Reuses `cookie_dec`.
 //
-// The Chrome 127+ `v20` app-bound scheme moves the key into a privileged
-// service; it cannot be decrypted from outside the browser, and the in-process
-// memory-scan fallback some tools use is intentionally NOT implemented. When `v20`
-// cookies are seen they are reported (`v20_found`) so the UI can tell the user
-// to use the browser (SSO) login instead.
+// The Chrome 127+ `v20` app-bound scheme wraps the key in the browser's own
+// elevation service; `cookie_dec::decrypt_app_bound_key` unwraps it through that
+// service's `IElevator` COM interface (per-browser CLSID). Current Chrome may bind
+// the elevator to its install path and reject outside callers; when the key cannot
+// be obtained the `v20` cookies are reported (`v20_found`) so the UI can offer the
+// browser (SSO) login instead.
 //
 // We collect every nexon.com cookie, then hand them to
 // `auth::session_from_browser_cookies` (NxLSession directly, else a TpaSession
@@ -31,6 +32,8 @@ pub enum Browser {
     Chrome,
     Edge,
     Brave,
+    Opera,
+    OperaGx,
 }
 
 impl Browser {
@@ -40,6 +43,29 @@ impl Browser {
             Browser::Chrome => "Chrome",
             Browser::Edge => "Edge",
             Browser::Brave => "Brave",
+            Browser::Opera => "Opera",
+            Browser::OperaGx => "Opera GX",
+        }
+    }
+
+    /// Profile subdirectory under the user-data root that holds `Network/Cookies`.
+    /// Chrome/Edge/Brave use `Default`; Opera keeps the profile at the root.
+    fn profile_subdir(self) -> &'static str {
+        match self {
+            Browser::Opera | Browser::OperaGx | Browser::Firefox => "",
+            _ => "Default",
+        }
+    }
+
+    /// The elevation-service identity for unwrapping this browser's v20 key, if
+    /// it ships one. Opera has no public elevator, so its v20 stays unreadable.
+    fn app_bound(self) -> Option<super::cookie_dec::AppBoundBrowser> {
+        use super::cookie_dec::AppBoundBrowser;
+        match self {
+            Browser::Chrome => Some(AppBoundBrowser::Chrome),
+            Browser::Edge => Some(AppBoundBrowser::Edge),
+            Browser::Brave => Some(AppBoundBrowser::Brave),
+            _ => None,
         }
     }
 }
@@ -60,12 +86,12 @@ pub struct BrowserImport {
     pub notes: Vec<String>,
 }
 
-/// Scan all supported browsers in priority order (Firefox, Chrome, Edge, Brave)
-/// for a Nexon session. Stops at the first browser that yields a usable session.
+/// Scan all supported browsers in priority order (Firefox, Chrome, Edge, Brave,
+/// Opera, Opera GX) for a Nexon session, stopping at the first usable one.
 /// `device_id` is used for a TpaSession exchange when no NxLSession is present.
 pub fn import_from_browsers(device_id: &str) -> Result<BrowserImport> {
     let mut out = BrowserImport::default();
-    for browser in [Browser::Firefox, Browser::Chrome, Browser::Edge, Browser::Brave] {
+    for browser in [Browser::Firefox, Browser::Chrome, Browser::Edge, Browser::Brave, Browser::Opera, Browser::OperaGx] {
         match read_browser(browser) {
             Ok(scan) => {
                 if scan.v20_found {
@@ -109,7 +135,7 @@ struct BrowserScan {
 fn read_browser(browser: Browser) -> Result<BrowserScan> {
     match browser {
         Browser::Firefox => read_firefox(),
-        Browser::Chrome | Browser::Edge | Browser::Brave => read_chromium(browser),
+        Browser::Chrome | Browser::Edge | Browser::Brave | Browser::Opera | Browser::OperaGx => read_chromium(browser),
     }
 }
 
@@ -198,24 +224,36 @@ fn read_firefox() -> Result<BrowserScan> {
 // ── Chromium (Chrome / Edge / Brave) ───────────────────────────────────────────
 
 fn chromium_user_data(browser: Browser) -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA")?;
-    let base = PathBuf::from(local);
-    let sub = match browser {
-        Browser::Chrome => base.join("Google").join("Chrome").join("User Data"),
-        Browser::Edge => base.join("Microsoft").join("Edge").join("User Data"),
-        Browser::Brave => base.join("BraveSoftware").join("Brave-Browser").join("User Data"),
-        Browser::Firefox => return None,
-    };
-    Some(sub)
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    // Opera stores its profile under Roaming AppData, the others under Local.
+    let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+    match browser {
+        Browser::Chrome => local.map(|b| b.join("Google").join("Chrome").join("User Data")),
+        Browser::Edge => local.map(|b| b.join("Microsoft").join("Edge").join("User Data")),
+        Browser::Brave => local.map(|b| b.join("BraveSoftware").join("Brave-Browser").join("User Data")),
+        Browser::Opera => roaming.map(|b| b.join("Opera Software").join("Opera Stable")),
+        Browser::OperaGx => roaming.map(|b| b.join("Opera Software").join("Opera GX Stable")),
+        Browser::Firefox => None,
+    }
 }
 
 fn read_chromium(browser: Browser) -> Result<BrowserScan> {
-    let user_data = chromium_user_data(browser).ok_or_else(|| anyhow!("LOCALAPPDATA not set"))?;
-    let db = user_data.join("Default").join("Network").join("Cookies");
+    let user_data = chromium_user_data(browser).ok_or_else(|| anyhow!("LOCALAPPDATA/APPDATA not set"))?;
+    let profile = match browser.profile_subdir() {
+        "" => user_data.clone(),
+        sub => user_data.join(sub),
+    };
+    let db = profile.join("Network").join("Cookies");
     if !db.exists() {
         return Err(anyhow!("{} not installed or no cookie store", browser.name()));
     }
-    let key = super::cookie_dec::get_chromium_key(&user_data.join("Local State")).ok();
+    let local_state = user_data.join("Local State");
+    let key = super::cookie_dec::get_chromium_key(&local_state).ok();
+    // v20 app-bound key, when the browser has an elevation service and it lets us.
+    // Done in a child process so a crash in the COM elevator can't kill the app.
+    let app_key = browser
+        .app_bound()
+        .and_then(|b| decrypt_app_bound_key_isolated(b, &local_state));
 
     let copy = PrivateDbCopy::new(&db).map_err(|e| anyhow!("copy Cookies db: {}", e))?;
     let result = (|| -> Result<(HashMap<String, String>, bool)> {
@@ -235,9 +273,12 @@ fn read_chromium(browser: Browser) -> Result<BrowserScan> {
             let value = if !plain.is_empty() {
                 plain
             } else if enc.len() >= 3 && &enc[0..3] == b"v20" {
-                // App-bound (Chrome 127+): not decryptable from outside the browser.
-                v20 = true;
-                String::new()
+                // App-bound (Chrome 127+): decrypt with the elevator key when we
+                // got one; otherwise report it so the UI can offer the login.
+                match app_key.as_deref() {
+                    Some(k) => super::cookie_dec::decrypt_cookie_v20(&enc, k).unwrap_or_default(),
+                    None => { v20 = true; String::new() }
+                }
             } else if let (false, Some(k)) = (enc.is_empty(), key.as_deref()) {
                 super::cookie_dec::decrypt_cookie(&enc, k, db_version).unwrap_or_default()
             } else if !enc.is_empty() {
@@ -255,6 +296,45 @@ fn read_chromium(browser: Browser) -> Result<BrowserScan> {
     drop(copy);
     let (cookies, v20_found) = result?;
     Ok(BrowserScan { cookies, v20_found })
+}
+
+/// Decrypt a browser's v20 app-bound key in a CHILD process (`--app-bound-key`),
+/// so a crash in the browser's COM elevation service cannot kill this process.
+/// Returns None on any failure, non-zero exit, or crash.
+#[cfg(target_os = "windows")]
+fn decrypt_app_bound_key_isolated(browser: super::cookie_dec::AppBoundBrowser, local_state: &Path) -> Option<Vec<u8>> {
+    use super::cookie_dec::AppBoundBrowser;
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe().ok()?;
+    let bname = match browser {
+        AppBoundBrowser::Chrome => "chrome",
+        AppBoundBrowser::Edge => "edge",
+        AppBoundBrowser::Brave => "brave",
+    };
+    let out = std::process::Command::new(exe)
+        .arg("--app-bound-key")
+        .arg(bname)
+        .arg(local_state)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let hex = String::from_utf8(out.stdout).ok()?;
+    let hex = hex.trim();
+    if hex.len() != 64 {
+        return None;
+    }
+    (0..32).map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()).collect()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn decrypt_app_bound_key_isolated(_browser: super::cookie_dec::AppBoundBrowser, _local_state: &Path) -> Option<Vec<u8>> {
+    None
 }
 
 // ── Shared helpers ─────────────────────────────────────────────────────────────

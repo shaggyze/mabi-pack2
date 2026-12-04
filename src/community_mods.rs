@@ -42,6 +42,8 @@ pub struct CommunityFeed {
     pub schema: u8,
     pub owner: String,
     pub mods: Vec<CommunityMod>,
+    #[serde(default)]
+    pub subscriptions: Vec<String>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Subscription {
@@ -222,7 +224,60 @@ fn replace_file(temporary: &Path, destination: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-fn install(token: &str, dir: &Path, item: &CommunityMod) -> Result<Subscription, String> {
+fn create_default_community_mod_file(mods_dir: &Path, item: &CommunityMod, destination: &Path) {
+    let safe_title: String = item
+        .title
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || " -_.".contains(c) { c } else { '_' })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(60)
+        .collect();
+    let mod_filename = if safe_title.is_empty() {
+        format!("{}.mod", item.id)
+    } else {
+        format!("{}.mod", safe_title)
+    };
+    let target = mods_dir.join(&mod_filename);
+
+    let mut enabled = true;
+    if let Ok(existing) = crate::mod_file::ModPackage::load(&target) {
+        enabled = existing.meta.enabled;
+    }
+
+    let rel_src = destination
+        .strip_prefix(mods_dir)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| destination.to_string_lossy().replace('\\', "/"));
+
+    let toml = format!(
+        r#"[meta]
+name = "{title}"
+version = "{version}"
+author = "Community"
+description = "Community mod synced from website"
+enabled = {enabled}
+tags = ["community", "{format}"]
+
+[pack]
+output = "uotiara_00001.{format}"
+
+[[files]]
+archive_path = "package/uotiara_00001.{format}"
+source = "{rel_src}"
+action = "replace"
+enabled = true
+"#,
+        title = item.title.replace('"', "\\\""),
+        version = item.version.replace('"', "\\\""),
+        enabled = enabled,
+        format = item.format,
+        rel_src = rel_src,
+    );
+    let _ = fs::write(&target, toml);
+}
+fn install(token: &str, dir: &Path, item: &CommunityMod, root: &Path) -> Result<Subscription, String> {
     validate_item(item)?;
     let response = client()?
         .get(format!("{}{}", origin(), item.download))
@@ -242,13 +297,79 @@ fn install(token: &str, dir: &Path, item: &CommunityMod) -> Result<Subscription,
     }
     // Archive headers depend on their filename: preserve it, isolate mods in
     // separate stable-ID directories instead of renaming private packages.
-    let dir = dir.join(&item.id);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let item_dir = dir.join(&item.id);
+    fs::create_dir_all(&item_dir).map_err(|e| e.to_string())?;
     let filename = item.filename.clone();
-    let destination = dir.join(&filename);
-    let temporary = dir.join(format!("{}.pending", item.id));
-    fs::write(&temporary, bytes).map_err(|e| e.to_string())?;
+    let destination = item_dir.join(&filename);
+    let temporary = item_dir.join(format!("{}.pending", item.id));
+    fs::write(&temporary, &bytes).map_err(|e| e.to_string())?;
     replace_file(&temporary, &destination)?;
+
+    let mods_dir = if root.file_name().is_some_and(|n| n.eq_ignore_ascii_case("community")) {
+        root.parent().unwrap_or(root)
+    } else {
+        root
+    };
+    let working_dir = mods_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    if item.format == "mod" {
+        let dest_mod = mods_dir.join(&filename);
+        let _ = fs::copy(&destination, &dest_mod);
+        let _ = crate::mod_file::ModPackage::load(&dest_mod)
+            .map(|pkg| pkg.apply_install_directives(&item_dir, &working_dir));
+    } else if item.format == "zip" {
+        let mut extracted_mod = false;
+        if let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(&bytes)) {
+            let mut mod_files = Vec::new();
+            for i in 0..archive.len() {
+                if let Ok(mut file) = archive.by_index(i) {
+                    let outpath = match file.enclosed_name() {
+                        Some(path) => path.to_owned(),
+                        None => continue,
+                    };
+                    let file_name = match outpath.file_name() {
+                        Some(f) => f.to_string_lossy().to_string(),
+                        None => continue,
+                    };
+                    if file.is_dir() {
+                        continue;
+                    }
+                    if file_name.to_lowercase().ends_with(".mod") {
+                        let target = mods_dir.join(&file_name);
+                        if let Ok(mut outfile) = fs::File::create(&target) {
+                            let _ = std::io::copy(&mut file, &mut outfile);
+                            mod_files.push(target);
+                        }
+                    } else if file_name.to_lowercase().ends_with(".exe")
+                        || file_name.to_lowercase().ends_with(".dll")
+                        || file_name.to_lowercase().ends_with(".asi")
+                    {
+                        let target = working_dir.join(&file_name);
+                        if let Ok(mut outfile) = fs::File::create(&target) {
+                            let _ = std::io::copy(&mut file, &mut outfile);
+                        }
+                    }
+                }
+            }
+            if !mod_files.is_empty() {
+                extracted_mod = true;
+                for mod_path in mod_files {
+                    let _ = crate::mod_file::ModPackage::load(&mod_path)
+                        .map(|pkg| pkg.apply_install_directives(&item_dir, &working_dir));
+                }
+            }
+        }
+        if !extracted_mod {
+            create_default_community_mod_file(mods_dir, item, &destination);
+        }
+    } else if item.format == "it" || item.format == "pack" {
+        create_default_community_mod_file(mods_dir, item, &destination);
+    }
+
     Ok(Subscription {
         revision: item.revision.clone(),
         sha256: item.sha256.clone(),
@@ -306,11 +427,46 @@ fn sync_with_token(
         // Unsubscribe stops updates; keep the downloaded mod as the user's file.
         state.subscriptions.remove(id);
         save_state(&dir, &state)?;
+        if let Ok(c) = client() {
+            let _ = c
+                .post(format!("{}/api/community/mods/{}/unsubscribe", origin(), id))
+                .bearer_auth(token)
+                .send();
+        }
+        let mods_dir = if root.file_name().is_some_and(|n| n.eq_ignore_ascii_case("community")) {
+            root.parent().unwrap_or(root)
+        } else {
+            root
+        };
+        if let Ok(rd) = fs::read_dir(mods_dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mod")) {
+                    if let Ok(pkg) = crate::mod_file::ModPackage::load(&path) {
+                        let has_src = pkg.files.iter().any(|f| f.source.as_deref().unwrap_or("").contains(id));
+                        if has_src || path.file_stem().is_some_and(|s| s == id) {
+                            let _ = fs::remove_file(&path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(id) = subscribe {
+        if hex(id, 32) {
+            if let Ok(c) = client() {
+                let _ = c
+                    .post(format!("{}/api/community/mods/{}/subscribe", origin(), id))
+                    .bearer_auth(token)
+                    .send();
+            }
+        }
     }
     let mut updated = Vec::new();
     let mut errors = Vec::new();
     for item in &feed.mods {
-        let requested = subscribe == Some(item.id.as_str());
+        let requested =
+            subscribe == Some(item.id.as_str()) || feed.subscriptions.contains(&item.id);
         if !requested && !state.subscriptions.contains_key(&item.id) {
             continue;
         }
@@ -331,14 +487,14 @@ fn sync_with_token(
                 }
             }
         }
-        if !["it", "pack"].contains(&item.format.as_str()) {
+        if !["it", "pack", "zip", "mod"].contains(&item.format.as_str()) {
             errors.push(format!(
-                "{}: download this archive from the website; automatic sync supports IT/PACK mods.",
+                "{}: automatic sync supports IT, PACK, ZIP, and MOD formats.",
                 item.title
             ));
             continue;
         }
-        match install(token, &dir, item) {
+        match install(token, &dir, item, root) {
             Ok(installed) => {
                 let old = state
                     .subscriptions
@@ -486,6 +642,8 @@ mod tests {
                         "id":"a".repeat(32),"revision":state.0,"title":"Edited PMG","version":"1","private":true,"format":"it","filename":"pmg-edit.it",
                         "size":state.1.len(),"sha256":format!("{:x}",Sha256::digest(&state.1)),"download":format!("/api/community/mods/{}/download",state.0)
                     }]})).unwrap()
+                } else if request.starts_with("POST /api/community/mods/") {
+                    serde_json::to_vec(&serde_json::json!({"ok": true})).unwrap()
                 } else {
                     state.3 += 1;
                     if state.2 {

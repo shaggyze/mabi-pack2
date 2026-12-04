@@ -4,7 +4,6 @@ mod vfs_ops;
 mod site;
 mod userscripts;
 mod world_preview;
-mod kanan_import;
 
 use encoding_rs::{WINDOWS_1252, SHIFT_JIS, EUC_KR, BIG5};
 
@@ -406,6 +405,18 @@ struct Config {
     #[serde(default = "default_true")]
     uotiara_sync: bool,
 
+    #[serde(default)]
+    mod_install_data: bool,
+
+    #[serde(default = "default_true")]
+    mod_install_it: bool,
+
+    #[serde(default)]
+    mod_install_pack: bool,
+
+    #[serde(default = "default_true")]
+    mod_install_mod_files: bool,
+
     #[serde(default = "default_true")]
 
     parallel_ops: bool,
@@ -525,6 +536,10 @@ impl Default for Config {
             product_id: default_product_id(),
             minimize_to_tray: false,
             uotiara_sync: true,
+            mod_install_data: false,
+            mod_install_it: true,
+            mod_install_pack: false,
+            mod_install_mod_files: true,
 
             parallel_ops: true,
 
@@ -648,13 +663,17 @@ fn init_logging(app: &tauri::AppHandle, level: &str) {
 
             Ok(mut f) => {
 
+                let now = chrono::Local::now();
+
+                let date_str = now.format("%Y-%m-%d %H:%M:%S %z");
+
                 let secs = std::time::SystemTime::now()
 
                     .duration_since(std::time::UNIX_EPOCH)
 
                     .map(|d| d.as_secs()).unwrap_or(0);
 
-                let _ = writeln!(f, "\n========== mabi-pack2 started (unix={}) log={} ==========", secs, log_path.display());
+                let _ = writeln!(f, "\n========== mabi-pack2 started ({}, unix={}) log={} ==========", date_str, secs, log_path.display());
 
                 loggers.push(simplelog::WriteLogger::new(log::LevelFilter::Info, config, FlushOnWrite(f)));
 
@@ -981,7 +1000,10 @@ fn log_to_file(app: tauri::AppHandle, level: String, message: String) {
 
         if let Ok(mut f) = OpenOptions::new().append(true).create(true).open(&state.0) {
 
-            let _ = writeln!(f, "[UI][{}] {}", level.to_uppercase(), message);
+            let ts = chrono::Utc::now().format("%H:%M:%S").to_string();
+                let line = format!("{} [{}] [UI] {}", ts, level.to_uppercase(), message);
+                let _ = writeln!(f, "{}", line);
+                println!("{}", line);
 
             let _ = f.flush();
 
@@ -3658,17 +3680,89 @@ async fn open_log_file() -> Result<(), String> {
 
 #[tauri::command]
 
+fn open_folder(path: String) -> Result<(), String> {
+
+    let p = PathBuf::from(&path);
+
+    if !p.exists() {
+
+        let _ = std::fs::create_dir_all(&p);
+
+    }
+
+    #[cfg(target_os = "windows")]
+
+    {
+
+        use std::os::windows::process::CommandExt;
+
+        std::process::Command::new("explorer")
+
+            .arg(&p)
+
+            .creation_flags(0x08000000)
+
+            .spawn()
+
+            .map_err(|e| e.to_string())?;
+
+    }
+
+    #[cfg(not(target_os = "windows"))]
+
+    {
+
+        std::process::Command::new("xdg-open")
+
+            .arg(&p)
+
+            .spawn()
+
+            .map_err(|e| e.to_string())?;
+
+    }
+
+    Ok(())
+
+}
+
+
+
+#[tauri::command]
+
 async fn execute_terminal_command(command: String) -> Result<String, String> {
 
     info!("[CONSOLE] Executing: {}", command);
 
     let output = if cfg!(target_os = "windows") {
 
-        std::process::Command::new("cmd")
+        #[cfg(target_os = "windows")]
 
-            .args(&["/C", &command])
+        {
 
-            .output()
+            use std::os::windows::process::CommandExt;
+
+            std::process::Command::new("cmd")
+
+                .args(&["/C", &command])
+
+                .creation_flags(0x08000000)
+
+                .output()
+
+        }
+
+        #[cfg(not(target_os = "windows"))]
+
+        {
+
+            std::process::Command::new("cmd")
+
+                .args(&["/C", &command])
+
+                .output()
+
+        }
 
     } else {
 
@@ -4207,6 +4301,15 @@ async fn preview_loose_file(path: String) -> Result<PreviewData, String> {
 
 
 #[derive(Serialize, Deserialize)]
+pub struct ModItem {
+    pub kind: String,
+    pub name: String,
+    pub enabled: bool,
+    pub category: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
 
 pub struct ModInfo {
 
@@ -4226,26 +4329,73 @@ pub struct ModInfo {
 
     pub is_public: bool,
 
+    pub mod_type: String,
+
+    pub memory_patch_count: usize,
+
+    pub enabled: bool,
+
+    pub items: Vec<ModItem>,
+
     pub error: Option<String>,
 
 }
+/// Resolve the mods/ directory: `./mods` in the current working directory, else next to the exe.
+fn resolve_mods_dir() -> std::path::PathBuf {
+    let in_target = |p: &std::path::Path| -> bool {
+        let s = p.to_string_lossy().to_ascii_lowercase();
+        s.contains("\\target\\") || s.contains("/target/") || s.ends_with("\\target") || s.ends_with("/target")
+    };
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if !in_target(parent) {
+                let p = parent.join("mods");
+                if p.is_dir() {
+                    return p;
+                }
+            } else {
+                let mut cur = parent;
+                while let Some(up) = cur.parent() {
+                    if !in_target(up) {
+                        let candidate = up.join("mods");
+                        if candidate.is_dir() {
+                            return candidate;
+                        }
+                    }
+                    cur = up;
+                }
+            }
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        if !in_target(&cwd) {
+            let p = cwd.join("mods");
+            if p.is_dir() {
+                return p;
+            }
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if !in_target(parent) {
+                return parent.join("mods");
+            }
+        }
+    }
+
+    std::env::current_dir()
+        .map(|cwd| cwd.join("mods"))
+        .unwrap_or_else(|_| std::path::Path::new("mods").to_path_buf())
+}
 
 
-
-/// Return the path to the mods/ directory next to the exe.
-
+/// Return the path to the mods/ directory.
 #[tauri::command]
-
 fn get_mods_dir() -> String {
-
-    std::env::current_exe()
-
-        .ok()
-
-        .and_then(|p| p.parent().map(|d| d.join("mods").to_string_lossy().to_string()))
-
-        .unwrap_or_else(|| "mods".to_string())
-
+    resolve_mods_dir().to_string_lossy().to_string()
 }
 
 
@@ -4255,17 +4405,7 @@ fn get_mods_dir() -> String {
 #[tauri::command]
 
 fn list_mod_files() -> Vec<ModInfo> {
-
-    let dir = std::env::current_exe()
-
-        .ok()
-
-        .and_then(|p| p.parent().map(|d| d.join("mods")))
-
-        .unwrap_or_else(|| std::path::Path::new("mods").to_path_buf());
-
-
-
+    let dir = resolve_mods_dir();
     mod_file::scan_mods(&dir)
 
         .into_iter()
@@ -4294,6 +4434,14 @@ fn list_mod_files() -> Vec<ModInfo> {
 
                     is_public: pkg.is_api_public(),
 
+                    mod_type: pkg.mod_type().to_string(),
+
+                    memory_patch_count: pkg.memory_patch_count(),
+
+                    enabled: pkg.meta.enabled,
+
+                    items: pkg.files.iter().map(|f| ModItem { kind: "file".to_string(), name: f.archive_path.clone(), enabled: f.enabled, category: None, description: Some(format!("{:?}", f.action)) }).chain(pkg.memory_patches.iter().map(|p| ModItem { kind: "patch".to_string(), name: p.name.clone(), enabled: p.enabled, category: p.category.clone(), description: p.description.clone() })).collect(),
+
                     error: None,
 
                 },
@@ -4316,6 +4464,14 @@ fn list_mod_files() -> Vec<ModInfo> {
 
                     is_public: false,
 
+                    mod_type: "error".to_string(),
+
+                    memory_patch_count: 0,
+
+                    enabled: false,
+
+                    items: Vec::new(),
+
                     error: Some(e.to_string()),
 
                 },
@@ -4329,6 +4485,69 @@ fn list_mod_files() -> Vec<ModInfo> {
 }
 
 
+
+/// Flip the `enabled` flag of one item (a memory patch or a file op) inside a
+/// `.mod` file in the mods/ directory and write the file back. The loader and
+/// the apply step read the flags from the .mod, so this is where the selection
+/// lives.
+#[tauri::command]
+fn set_mod_item_enabled(file: String, kind: String, name: String, enabled: bool) -> Result<(), String> {
+    if file.contains('/') || file.contains('\\') || file.contains("..") {
+        return Err("invalid mod file name".to_string());
+    }
+    let dir = resolve_mods_dir();
+    let path = dir.join(&file);
+    let mut pkg = mabi_pack2::mod_file::ModPackage::load(&path).map_err(|e| e.to_string())?;
+    let found = match kind.as_str() {
+        "patch" => pkg.memory_patches.iter_mut().find(|p| p.name == name).map(|p| p.enabled = enabled).is_some(),
+        "file" => pkg.files.iter_mut().find(|f| f.archive_path == name).map(|f| f.enabled = enabled).is_some(),
+        _ => false,
+    };
+    if !found { return Err(format!("no {} item named {:?}", kind, name)); }
+    let toml = pkg.to_toml().map_err(|e| e.to_string())?;
+    std::fs::write(&path, toml).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Enable or disable a whole `.mod` file in `mods/` (`[meta].enabled`).
+#[tauri::command]
+fn set_mod_enabled(file: String, enabled: bool) -> Result<(), String> {
+    if file.contains('/') || file.contains('\\') || file.contains("..") {
+        return Err("invalid mod file name".to_string());
+    }
+    let dir = resolve_mods_dir();
+    let path = dir.join(&file);
+    let mut pkg = mabi_pack2::mod_file::ModPackage::load(&path).map_err(|e| e.to_string())?;
+    pkg.meta.enabled = enabled;
+    let toml = pkg.to_toml().map_err(|e| e.to_string())?;
+    std::fs::write(&path, toml).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Rebuild `runtime_patches.json` from enabled `.mod` files (or clear it when `/mods/*.mod` is off).
+#[tauri::command]
+fn sync_runtime_mod_patches(mod_files_enabled: bool) -> Result<usize, String> {
+    let data_dir = mabi_pack2::launcher::profile::data_dir();
+    let _ = std::fs::create_dir_all(&data_dir);
+    let runtime_cfg = data_dir.join("runtime_patches.json");
+    if !mod_files_enabled {
+        std::fs::write(&runtime_cfg, "[]").map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
+    let dir = resolve_mods_dir();
+    let mut patches = Vec::new();
+    for (_path, res) in mod_file::scan_mods(&dir) {
+        if let Ok(pkg) = res {
+            if pkg.meta.enabled {
+                patches.extend(pkg.memory_patches);
+            }
+        }
+    }
+    let enabled_count = patches.iter().filter(|p| p.enabled).count();
+    std::fs::write(&runtime_cfg, serde_json::to_string_pretty(&patches).unwrap_or_else(|_| "[]".into()))
+        .map_err(|e| e.to_string())?;
+    Ok(enabled_count)
+}
 
 /// Read a .mod file's raw TOML text (both apply_mod call sites pass this
 
@@ -4363,14 +4582,9 @@ fn get_mod_template() -> String {
 // package is built server-side by `POST <origin>/api/pack` with
 // `{"selected":[ids],"format":"it"|"pack"}`, which returns the archive bytes.
 // These commands run in Rust so the webview's CORS policy doesn't apply.
-
-/// `mods/web/` next to the exe — where website packages are installed.
+/// `mods/web/` next to the exe or in ./mods — where website packages are installed.
 fn web_mods_dir() -> std::path::PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("mods")))
-        .unwrap_or_else(|| std::path::Path::new("mods").to_path_buf())
-        .join("web")
+    resolve_mods_dir().join("web")
 }
 
 /// Website account sync for the owner's own approved (also private) uploads
@@ -4631,22 +4845,61 @@ fn install_web_mod_blocking(pack_url: String, id: u32, name: String, format: Str
         (None, None) => unreachable!(),
     }
     let mut versions = read_web_mod_versions();
-    match version.filter(|v| !v.is_empty()) {
-        Some(v) => { versions.insert(id, v); }
+    match version.as_deref().filter(|v| !v.is_empty()) {
+        Some(v) => { versions.insert(id, v.to_string()); }
         None => { versions.remove(&id); }
     }
     write_web_mod_versions(&versions)?;
+
+    let mods_dir = resolve_mods_dir();
+    let mod_file_dest = mods_dir.join(format!("MOD{:04} - {}.mod", id, safe));
+    let mut mod_enabled = true;
+    if let Ok(existing) = mabi_pack2::mod_file::ModPackage::load(&mod_file_dest) {
+        mod_enabled = existing.meta.enabled;
+    }
+    let toml_content = format!(
+r#"[meta]
+name = "{mod_name}"
+version = "{ver}"
+author = "Website"
+description = "Synced from mabipatcher catalog (MOD{id:04})"
+enabled = {mod_enabled}
+tags = ["website", "online"]
+
+[pack]
+output = "uotiara_00001.{format}"
+
+[[files]]
+archive_path = "package/uotiara_00001.{format}"
+source = "web/MOD{id:04} - {safe_file}.{format}"
+action = "replace"
+enabled = true
+"#,
+        mod_name = name.replace('\\', "\\\\").replace('"', "\\\""),
+        safe_file = safe.replace('\\', "\\\\").replace('"', "\\\""),
+        ver = version.as_deref().filter(|v| !v.is_empty()).unwrap_or("1.0").replace('\\', "\\\\").replace('"', "\\\""),
+        mod_enabled = mod_enabled,
+        id = id,
+        format = format,
+    );
+    let _ = std::fs::write(&mod_file_dest, toml_content);
+
     Ok(dest.to_string_lossy().to_string())
 }
-/// Build `package\uotiara_00001.it` in the game from the uotiara files in
-/// `appdata\data` plus every installed mod (src/game_mods.rs).
+/// Build `package\uotiara_00001.it`, `uotiara_00001.pack`, and/or `data\` files
+/// in the game folder from uotiara files plus every installed mod (src/game_mods.rs).
 #[tauri::command]
-async fn apply_mods_to_game(game_path: String) -> Result<mabi_pack2::game_mods::ApplyReport, String> {
+async fn apply_mods_to_game(
+    game_path: String,
+    methods: Option<mabi_pack2::game_mods::InstallMethods>,
+) -> Result<mabi_pack2::game_mods::ApplyReport, String> {
     if game_path.trim().is_empty() { return Err("set the game folder in Settings first".into()); }
     let mods = web_mods_dir().parent().map(|p| p.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("mods"));
     let salts = load_salts();
+    let methods = methods.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        mabi_pack2::game_mods::apply(std::path::Path::new(&game_path), &mods, &salts).map_err(|e| format!("{:#}", e))
+        mabi_pack2::game_mods::apply_with_methods(std::path::Path::new(&game_path), &mods, &salts, methods)
+            .map_err(|e| format!("{:#}", e))
     }).await.map_err(|e| e.to_string())?
 }
 /// Pack the loose uotiara files into the mods cache in the background at startup,
@@ -4739,6 +4992,17 @@ fn remove_web_mod_blocking(id: u32) -> Result<u32, String> {
     }
     let mut versions = read_web_mod_versions();
     if versions.remove(&id).is_some() { write_web_mod_versions(&versions)?; }
+
+    let mods_dir = resolve_mods_dir();
+    if let Ok(rd) = std::fs::read_dir(mods_dir) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with(&prefix) && n.ends_with(".mod") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+
     Ok(removed)
 }
 
@@ -4804,16 +5068,29 @@ fn login_response(r: anyhow::Result<mabi_pack2::launcher::auth::LoginResult>) ->
     }
 }
 
-fn delete_webview_cookies() {
-    let localappdata = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    if localappdata.is_empty() { return; }
-    let cookies_db = std::path::PathBuf::from(&localappdata)
-        .join("com.shaggyze.mabi-patcher")
-        .join("EBWebView")
-        .join("Default")
-        .join("Network")
-        .join("Cookies");
-    let _ = std::fs::remove_file(&cookies_db);
+/// Clear Nexon's "stay logged in" cookies from the shared WebView2 store so the
+/// next login window starts signed out. The Cookies file is locked while the app
+/// runs, so deleting the file fails; this removes the cookies through WebView2.
+/// A profile keeps its own saved session, so switching back still logs in.
+async fn clear_nexon_cookies(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    let Some(win) = app.get_webview("main") else { return };
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        for u in ["https://www.nexon.com/", "https://nexon.com/", "https://nxl.nxfs.nexon.com/"] {
+            if let Ok(url) = u.parse::<tauri::Url>() {
+                if let Ok(cookies) = win.cookies_for_url(url) {
+                    for c in cookies { let _ = win.delete_cookie(c); }
+                }
+            }
+        }
+    }).await;
+}
+
+/// Force the in-app Nexon login to sign out, used when a new profile is created.
+#[tauri::command]
+async fn clear_nexon_login(app: tauri::AppHandle) -> Result<(), String> {
+    clear_nexon_cookies(&app).await;
+    Ok(())
 }
 
 /// Settings > Launcher > Reset Cache: clears the app's whole WebView2 profile
@@ -4910,6 +5187,22 @@ fn is_nexon_verification_page(url: &str) -> bool {
 /// launcher (and Rua): launcher User-Agent, launcher return_url and the startup
 /// script above. Cookies are read live from WebView2 every 2 s; NxLSession is used
 /// directly, TpaSession is exchanged, an arenaSid-only login is upgraded.
+fn ensure_not_launcher_imported(profile_id: Option<&str>) -> Result<(), String> {
+    if let Some(id) = profile_id.filter(|s| !s.is_empty()) {
+        if let Ok(store) = mabi_pack2::launcher::profile::ProfileStore::load() {
+            if let Some(p) = store.get(id) {
+                if let Some(src) = p.imported_source() {
+                    return Err(format!(
+                        "Profile '{}' was imported from {} and cannot be overwritten by the in-app login browser. Refresh its session from {} instead.",
+                        p.name, src, src
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn nexon_login_webview(
     app: tauri::AppHandle,
@@ -4920,13 +5213,27 @@ async fn nexon_login_webview(
     use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
     use mabi_pack2::launcher::auth;
 
+    ensure_not_launcher_imported(profile_id.as_deref())?;
     let dev = login_device_id(profile_id.as_deref(), "");
     if let Some(old) = app.get_webview_window("nexon_login") {
         let _ = old.destroy();
     }
-    delete_webview_cookies();
+    let pid_safe = profile_id.as_deref().unwrap_or("default")
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect::<String>();
+    let profile_data_dir = std::env::var("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+        .join("mabi-patcher")
+        .join("webview_profiles")
+        .join(pid_safe);
+    let _ = std::fs::create_dir_all(&profile_data_dir);
+    log::info!("[Launcher] Login window using profile data directory: {}", profile_data_dir.display());
+
     let window = WebviewWindowBuilder::new(&app, "nexon_login", WebviewUrl::External(NEXON_LOGIN_URL.parse().unwrap()))
         .title(title.as_deref().unwrap_or("Nexon Login"))
+        .data_directory(profile_data_dir)
         .inner_size(500.0, 800.0)
         .resizable(true)
         .user_agent(auth::USER_AGENT)
@@ -4982,8 +5289,33 @@ async fn nexon_login_webview(
                 let _ = window.set_title(t);
             }
         }
-        // SSO / captcha providers and Nexon's verification pages: keep waiting.
-        if !url.contains("nexon.com") || verifying {
+        // SSO / captcha providers: keep waiting (no nexon.com cookies to read).
+        if !url.contains("nexon.com") {
+            pending = false;
+            continue;
+        }
+        // Emailed-code page: it submits over AJAX without changing the URL, and the
+        // init script copies NxLSession into cookies on success. Catch that here so
+        // the login finishes without the user having to close the window.
+        if verifying {
+            let w = window.clone();
+            if let Ok(Ok(cookies)) = tauri::async_runtime::spawn_blocking(move || w.cookies()).await {
+                let vmap: std::collections::HashMap<String, String> = cookies.iter()
+                    .filter(|c| c.domain().map(|d| d.to_ascii_lowercase().contains("nexon")).unwrap_or(false))
+                    .filter(|c| !c.value().is_empty())
+                    .map(|c| (c.name().to_string(), c.value().to_string()))
+                    .collect();
+                if vmap.contains_key("NxLSession") || vmap.contains_key("TpaSession") {
+                    last_cookies = vmap.clone();
+                    let d = dev.clone();
+                    if let Ok(Ok(Some(session))) = tauri::async_runtime::spawn_blocking(
+                        move || auth::session_from_login_cookies(&vmap, &d, false)).await
+                    {
+                        let _ = window.destroy();
+                        return Ok(serde_json::json!({ "session": session, "expiresIn": session_secs }));
+                    }
+                }
+            }
             pending = false;
             continue;
         }
@@ -5040,13 +5372,13 @@ async fn nexon_login_webview(
                 } else {
                     log::info!("[Launcher] Browser login complete (tpa={}, {})", session.tpa, session_src);
                 }
-                let _ = window.close();
+                let _ = window.destroy();
                 return Ok(serde_json::json!({ "session": session, "expiresIn": session_secs }));
             }
             Ok(None) => {}
             // A rejected TpaSession exchange is final (single-use cookie): stop and report.
             Err(e) => {
-                let _ = window.close();
+                let _ = window.destroy();
                 return Err(e.to_string());
             }
         }
@@ -5055,54 +5387,89 @@ async fn nexon_login_webview(
 
 /// The profile's stored session, checked with Nexon first (as Rua does on start):
 /// GET /account (200 = use as is); a 401 is refreshed through autologin where
-/// Nexon allows it (email logins; browser/SSO sessions can't be). Returns
-/// `{ session, expiresIn? }`; an error means "log in again".
+/// Nexon allows it (email logins; browser/SSO sessions can't be). Imported
+/// Nexon Launcher profiles also fall back to refreshing from the Nexon Launcher
+/// cookie store. Returns `{ session, expiresIn?, refreshedFrom? }`; an error
+/// means "log in again".
 #[tauri::command]
 async fn launcher_restore_session(id: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         use mabi_pack2::launcher::{auth, profile};
         let p = profile::load_profile(&id).map_err(|e| e.to_string())?;
+        let imported_nexon = p.imported_source() == Some("nexon_launcher");
+        let mut restore_err: Option<String> = None;
+
         // A locally expired session is still worth one try: Nexon answers 401 and
         // autologin renews it, as the official launcher does after a long break.
-        if p.session_token.is_empty() {
-            return Err("No stored session".to_string());
-        }
-        let mut session = match p.session.clone() {
-            Some(s) => s,
-            None => return Err("No stored session".to_string()),
-        };
-        match auth::fetch_account(&mut session) {
-            Ok(200) => {
-                // Account may hand back refreshed cookies: keep them on the profile.
-                let _ = profile::save_session(&id, &session, 0);
-                Ok(serde_json::json!({ "session": session }))
-            }
-            Ok(401) => match auth::refresh_with_expiry(&mut session) {
-                Ok(expires) => {
-                    let _ = profile::save_session(&id, &session, expires);
-                    Ok(serde_json::json!({ "session": session, "expiresIn": expires }))
+        if !p.session_token.is_empty() {
+            if let Some(mut session) = p.session.clone() {
+                match auth::fetch_account(&mut session) {
+                    Ok(200) => {
+                        // Account may hand back refreshed cookies: keep them on the profile.
+                        let _ = profile::save_session(&id, &session, 0);
+                        return Ok(serde_json::json!({ "session": session }));
+                    }
+                    Ok(401) => match auth::refresh_with_expiry(&mut session) {
+                        Ok(expires) => {
+                            let _ = profile::save_session(&id, &session, expires);
+                            return Ok(serde_json::json!({ "session": session, "expiresIn": expires }));
+                        }
+                        // Nexon refuses sessions during maintenance: keep this one.
+                        Err(e) if auth::is_maintenance_error(&e) => {
+                            return Ok(maintenance_restore(session, &e));
+                        }
+                        Err(e) => {
+                            if !imported_nexon {
+                                return Err(e.to_string());
+                            }
+                            log::warn!("[Launcher] Imported profile token refresh failed ({}); trying Nexon Launcher", e);
+                            restore_err = Some(e.to_string());
+                        }
+                    },
+                    Ok(code) => {
+                        let e = auth::or_maintenance(
+                            auth::AuthError::Http { status: code, code: 0, body: String::new() }.into(),
+                            code,
+                        );
+                        if auth::is_maintenance_error(&e) {
+                            return Ok(maintenance_restore(session, &e));
+                        }
+                        if !imported_nexon {
+                            return Err(format!("Session check failed (HTTP {})", code));
+                        }
+                        log::warn!("[Launcher] Imported profile session check returned HTTP {}; trying Nexon Launcher", code);
+                        restore_err = Some(format!("Session check failed (HTTP {})", code));
+                    }
+                    // Network trouble: keep the stored session; the launch retries and refreshes.
+                    Err(e) => {
+                        log::warn!("[Launcher] Session check failed: {}", e);
+                        return Ok(serde_json::json!({ "session": session }));
+                    }
                 }
-                // Nexon refuses sessions during maintenance: keep this one.
-                Err(e) if auth::is_maintenance_error(&e) => Ok(maintenance_restore(session, &e)),
-                Err(e) => Err(e.to_string()),
-            },
-            Ok(code) => {
-                let e = auth::or_maintenance(
-                    auth::AuthError::Http { status: code, code: 0, body: String::new() }.into(),
-                    code,
-                );
-                if auth::is_maintenance_error(&e) {
-                    Ok(maintenance_restore(session, &e))
-                } else {
-                    Err(format!("Session check failed (HTTP {})", code))
-                }
-            }
-            // Network trouble: keep the stored session; the launch retries and refreshes.
-            Err(e) => {
-                log::warn!("[Launcher] Session check failed: {}", e);
-                Ok(serde_json::json!({ "session": session }))
             }
         }
+
+        if imported_nexon {
+            match import_or_refresh_nexon_launcher_session(Some(&id)) {
+                Ok((imported, expires_in)) => {
+                    let _ = profile::save_login(&id, &imported, expires_in);
+                    return Ok(serde_json::json!({
+                        "session": imported,
+                        "expiresIn": expires_in,
+                        "refreshedFrom": "nexon_launcher"
+                    }));
+                }
+                Err(e) => {
+                    let msg = match restore_err {
+                        Some(prev) => format!("{} ({})", prev, e),
+                        None => e,
+                    };
+                    return Err(format!("[RELOGIN] {}", msg));
+                }
+            }
+        }
+
+        Err("No stored session".to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -5119,15 +5486,16 @@ fn maintenance_restore(session: mabi_pack2::launcher::auth::NexonSession, e: &an
     serde_json::json!({ "session": session, "maintenance": { "end": end, "title": title } })
 }
 
-/// Import session from the official Nexon Launcher's cookie store.
-#[tauri::command]
-fn launcher_import_session(profile_id: Option<String>) -> Result<serde_json::Value, String> {
+fn import_or_refresh_nexon_launcher_session(
+    profile_id: Option<&str>,
+) -> Result<(mabi_pack2::launcher::auth::NexonSession, i32), String> {
     use mabi_pack2::launcher::{auth, import_guard, profile};
     const SOURCE: &str = "nexon_launcher";
-    let dev = login_device_id(profile_id.as_deref(), "");
-    let source_mtime = auth::nexon_launcher_cookie_db().map(|p| import_guard::file_mtime(&p)).unwrap_or(0);
+    let dev = login_device_id(profile_id, "");
+    let source_mtime = auth::nexon_launcher_cookie_db()
+        .map(|p| import_guard::file_mtime(&p))
+        .unwrap_or(0);
     let profile_expires_at = profile_id
-        .as_deref()
         .filter(|s| !s.is_empty())
         .and_then(|id| profile::ProfileStore::load().ok().and_then(|st| st.get(id).map(|p| p.session_expires_at)))
         .unwrap_or(0);
@@ -5138,20 +5506,41 @@ fn launcher_import_session(profile_id: Option<String>) -> Result<serde_json::Val
     }
     let mut session = auth::import_from_nexon_launcher(&dev).map_err(|e| e.to_string())?;
     // Check the session before handing it over; a dead one is flagged, not saved.
-    let expired = match auth::check_session(&mut session) {
-        Ok(200) => false,
-        Ok(_) => matches!(auth::refresh(&mut session), Err(ref e) if auth::is_session_expired(e)),
-        Err(_) => false, // network trouble: let the caller try the session
+    let expires_in = match auth::check_session(&mut session) {
+        Ok(200) => auth::nexon_launcher_session_expires_in().unwrap_or(0) as i32,
+        Ok(_) => match auth::refresh_with_expiry(&mut session) {
+            Ok(exp) => {
+                if exp > 0 {
+                    exp
+                } else {
+                    auth::nexon_launcher_session_expires_in().unwrap_or(0) as i32
+                }
+            }
+            Err(ref e) if auth::is_session_expired(e) => {
+                import_guard::flag(SOURCE, source_mtime, profile_expires_at);
+                log::warn!("[Launcher] Nexon Launcher session is expired; flagged until it changes");
+                return Err("The Nexon Launcher's saved session is expired. Log in to the Nexon Launcher, then import again.".to_string());
+            }
+            Err(_) => auth::nexon_launcher_session_expires_in().unwrap_or(0) as i32,
+        },
+        Err(_) => auth::nexon_launcher_session_expires_in().unwrap_or(0) as i32,
     };
-    if expired {
-        import_guard::flag(SOURCE, source_mtime, profile_expires_at);
-        log::warn!("[Launcher] Nexon Launcher session is expired; flagged until it changes");
-        return Err("The Nexon Launcher's saved session is expired. Log in to the Nexon Launcher, then import again.".to_string());
-    }
     import_guard::clear(SOURCE);
-    // The launcher's own NxLSession cookie date (14 days for a launcher login).
-    let expires_in = auth::nexon_launcher_session_expires_in().unwrap_or(0);
-    log::info!("[Launcher] Imported the Nexon Launcher session ({})", if expires_in > 0 { format!("valid for {} d {} h", expires_in / 86400, expires_in % 86400 / 3600) } else { "no expiry in its cookie".to_string() });
+    log::info!(
+        "[Launcher] Imported the Nexon Launcher session ({})",
+        if expires_in > 0 {
+            format!("valid for {} d {} h", expires_in / 86400, expires_in % 86400 / 3600)
+        } else {
+            "no expiry in its cookie".to_string()
+        }
+    );
+    Ok((session, expires_in))
+}
+
+/// Import session from the official Nexon Launcher's cookie store.
+#[tauri::command]
+fn launcher_import_session(profile_id: Option<String>) -> Result<serde_json::Value, String> {
+    let (session, expires_in) = import_or_refresh_nexon_launcher_session(profile_id.as_deref())?;
     Ok(serde_json::json!({ "session": session, "expiresIn": expires_in }))
 }
 
@@ -5170,23 +5559,18 @@ fn login_device_id(profile_id: Option<&str>, email: &str) -> String {
     mabi_pack2::launcher::auth::device_id(email)
 }
 
-/// Import a Nexon session from the user's installed browsers (Firefox, Chrome,
-/// Edge, Brave). Returns `{ session?, browser?, v20_found, notes }`.
-#[tauri::command]
-async fn launcher_import_browser(profile_id: Option<String>) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let dev = login_device_id(profile_id.as_deref(), "");
-        let r = mabi_pack2::launcher::cookies::import_from_browsers(&dev).map_err(|e| e.to_string())?;
-        for note in &r.notes {
-            log::info!("[Launcher] Browser import: {}", note);
-        }
-        serde_json::to_value(&r).map_err(|e| e.to_string())
-    }).await.map_err(|e| e.to_string())?
-}
-
 /// Store a full session (cookies + NxLSession) on a profile, like the CLI does.
 #[tauri::command]
-fn launcher_save_profile_session(id: String, session: SessionInfo, expires_in: Option<i32>, fresh: Option<bool>) -> Result<(), String> {
+fn launcher_save_profile_session(
+    id: String,
+    session: SessionInfo,
+    expires_in: Option<i32>,
+    fresh: Option<bool>,
+    source: Option<String>,
+) -> Result<(), String> {
+    if source.as_deref() == Some("webview") {
+        ensure_not_launcher_imported(Some(&id))?;
+    }
     // A new sign-in restarts the signed-in clock and drops the old session's expiry.
     if fresh.unwrap_or(false) {
         mabi_pack2::launcher::profile::mark_login(&id).map_err(|e| e.to_string())?;
@@ -5469,7 +5853,7 @@ async fn launcher_get_version(session: SessionInfo) -> Result<serde_json::Value,
             .call().map_err(|e| e.to_string())?
             .into_reader().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         let m = patch::Manifest::parse(&hash, &bytes).map_err(|e| e.to_string())?;
-        let version = get_managed_version(m.buildtime.round() as i64)
+        let version = patch::lookup_managed_version(m.buildtime.round() as i64, None, true)
             .map(|v| v as i32)
             .ok_or_else(|| "version lookup failed".to_string())?;
         Ok(serde_json::json!({ "version": version, "session": session }))
@@ -5534,6 +5918,8 @@ fn launcher_save_profile(
 
     profile_type: Option<String>,
 
+    imported_from: Option<String>,
+
     login_ip: Option<String>,
 
     login_port: Option<u16>,
@@ -5560,7 +5946,7 @@ fn launcher_save_profile(
 
         // Deduplicate: if creating new and same email exists, update that profile
         let resolved_id = if id.is_none() && !email.is_empty() {
-            store.profiles.iter().find(|p| p.email.eq_ignore_ascii_case(&email)).map(|p| p.id.clone())
+            store.profiles.iter().find(|p| !p.is_launcher_imported() && p.email.eq_ignore_ascii_case(&email)).map(|p| p.id.clone())
         } else {
             id.clone()
         };
@@ -5584,6 +5970,8 @@ fn launcher_save_profile(
         profile.auto_login = auto_login;
 
         if let Some(v) = profile_type { profile.profile_type = v; }
+
+        if let Some(v) = imported_from.filter(|s| !s.is_empty()) { profile.imported_from = v; }
 
         if let Some(v) = login_ip { profile.login_ip = v; }
 
@@ -5856,11 +6244,54 @@ async fn launcher_launch(
             let exe = dir.join("Client.exe");
             let info = match launcher_mod::launch_official(&mut nexon_session, &exe, false) {
                 Ok(info) => info,
-                // The session could not be refreshed: ask the user to log in again
-                // instead of showing a bare error.
+                // The session could not be refreshed on its own: for imported Nexon Launcher
+                // profiles, fall back to refreshing from the Nexon Launcher cookie store before
+                // asking the user to log in again.
                 Err(e) if mabi_pack2::launcher::auth::is_session_expired(&e) => {
-                    log::warn!("[Launcher] Session refresh failed: {}", e);
-                    return Ok(serde_json::json!({ "relogin_required": true, "error": e.to_string() }));
+                    let imported_nexon = profile_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .and_then(|id| {
+                            mabi_pack2::launcher::profile::ProfileStore::load()
+                                .ok()
+                                .and_then(|st| st.get(id).map(|p| p.imported_source() == Some("nexon_launcher")))
+                        })
+                        .unwrap_or(false);
+                    if imported_nexon {
+                        if let Some(pid) = profile_id.as_deref().filter(|s| !s.is_empty()) {
+                            match import_or_refresh_nexon_launcher_session(Some(pid)) {
+                                Ok((mut fresh, expires_in)) => {
+                                    let _ = mabi_pack2::launcher::profile::save_login(pid, &fresh, expires_in);
+                                    if expires_in > 0 && fresh.refreshed_expires_in.is_none() {
+                                        fresh.refreshed_expires_in = Some(expires_in);
+                                    }
+                                    match launcher_mod::launch_official(&mut fresh, &exe, false) {
+                                        Ok(info) => {
+                                            nexon_session = fresh;
+                                            info
+                                        }
+                                        Err(e2) if mabi_pack2::launcher::auth::is_session_expired(&e2) => {
+                                            log::warn!("[Launcher] Session refresh failed after Nexon Launcher import: {}", e2);
+                                            return Ok(serde_json::json!({ "relogin_required": true, "error": e2.to_string() }));
+                                        }
+                                        Err(e2) => {
+                                            return Err(session_err(auth_err(e2), &token_before, Some(&fresh), profile_id.as_deref()));
+                                        }
+                                    }
+                                }
+                                Err(imp_err) => {
+                                    log::warn!("[Launcher] Session refresh failed ({}); Nexon Launcher refresh failed ({})", e, imp_err);
+                                    return Ok(serde_json::json!({ "relogin_required": true, "error": format!("{} ({})", e, imp_err) }));
+                                }
+                            }
+                        } else {
+                            log::warn!("[Launcher] Session refresh failed: {}", e);
+                            return Ok(serde_json::json!({ "relogin_required": true, "error": e.to_string() }));
+                        }
+                    } else {
+                        log::warn!("[Launcher] Session refresh failed: {}", e);
+                        return Ok(serde_json::json!({ "relogin_required": true, "error": e.to_string() }));
+                    }
                 }
                 Err(e) => return Err(session_err(auth_err(e), &token_before, Some(&nexon_session), profile_id.as_deref())),
             };
@@ -5878,11 +6309,9 @@ async fn launcher_launch(
 
         // Run post-launch hook
         if let Some(ref cmd) = post_launch_cmd.as_ref().filter(|s| !s.trim().is_empty()) {
-
             launcher_mod::run_hook(cmd, dir, profile_name.as_deref().unwrap_or("")).map_err(|e| {
                 session_err(format!("Post-launch hook failed: {}", e), &token_before, launched_session.as_ref(), profile_id.as_deref())
             })?;
-
         }
 
         Ok(result)
@@ -5982,24 +6411,18 @@ fn detect_launcher_profiles() -> Result<Vec<DetectedProfile>, String> {
     // 1. Nexon Launcher
 
     let nexon_exe = r"C:\Program Files (x86)\Nexon\Nexon Launcher\nexon_launcher.exe";
+    let has_nexon_cookies = mabi_pack2::launcher::auth::nexon_launcher_cookie_db()
+        .is_some_and(|p| p.exists());
 
-    if std::path::Path::new(nexon_exe).exists() {
+    if std::path::Path::new(nexon_exe).exists() || has_nexon_cookies {
 
-        let client_exe = r"C:\Nexon\Library\mabinogi\appdata\Client.exe";
-
-        let client_dir = if std::path::Path::new(client_exe).exists() {
-
-            r"C:\Nexon\Library\mabinogi\appdata".to_string()
-
-        } else {
-
-            String::new()
-
-        };
+        let client_dir = mabi_pack2::launcher::detect::find_game_exe()
+            .and_then(|exe| exe.parent().map(|d| d.to_string_lossy().to_string()))
+            .unwrap_or_default();
 
         detected.push(DetectedProfile {
 
-            source: "nexon".to_string(),
+            source: "nexon_launcher".to_string(),
 
             name: "Nexon NA (Official)".to_string(),
 
@@ -6109,27 +6532,7 @@ fn detect_launcher_profiles() -> Result<Vec<DetectedProfile>, String> {
 
 
 
-    // 3. Kanan: its Launcher.exe keeps saved accounts in profiles.dat beside it
-    //    (usually <Mabinogi>\Kanan, installed there by uotiara). Kanan launches
-    //    the official NA client, so the entry is an official profile.
-    if let Some(dat) = mabi_pack2::launcher::kanan_import::default_path() {
-        let client_dir = mabi_pack2::launcher::kanan_import::game_dirs()
-            .into_iter()
-            .find(|d| d.join("Client.exe").exists())
-            .map(|d| d.to_string_lossy().to_string())
-            .unwrap_or_default();
-        detected.push(DetectedProfile {
-            source: "kanan".to_string(),
-            name: "Kanan".to_string(),
-            client_dir,
-            login_ip: String::new(),
-            login_port: 0,
-            chat_ip: String::new(),
-            chat_port: 0,
-            is_official: true,
-            profiles_path: dat.to_string_lossy().to_string(),
-        });
-    }
+
     Ok(detected)
 
 }
@@ -6389,13 +6792,19 @@ fn get_mabi_version_remote() -> Result<serde_json::Value, String> {
 
         .and_then(|v| v.as_str()).unwrap_or("").to_string();
 
-    let remote_version: i32 = manifest_url.split("/")
+    let mut remote_version: i32 = manifest_url.split("/")
 
         .find(|s| s.ends_with("R") && s[..s.len().saturating_sub(1)].chars().all(|c| c.is_ascii_digit()))
 
         .and_then(|s| s[..s.len()-1].parse().ok())
 
         .unwrap_or(0);
+
+    if remote_version == 0 {
+        remote_version = mabi_pack2::launcher::patch::fetch_shaggy_api_version(0)
+            .or_else(mabi_pack2::launcher::patch::fetch_shaggy_temp_version)
+            .unwrap_or(0) as i32;
+    }
 
     Ok(serde_json::json!({
 
@@ -6523,7 +6932,7 @@ fn apply_mod(
 
     mod_toml: String,
 
-    archive: String,
+    archive: Option<String>,
 
     key: Option<String>,
 
@@ -6534,6 +6943,41 @@ fn apply_mod(
     let pkg = mabi_pack2::mod_file::ModPackage::from_str(&mod_toml)
 
         .map_err(|e| e.to_string())?;
+
+    if !pkg.meta.enabled {
+        if pkg.is_runtime_only() {
+            let data_dir = mabi_pack2::launcher::profile::data_dir();
+            let _ = std::fs::create_dir_all(&data_dir);
+            let runtime_cfg = data_dir.join("runtime_patches.json");
+            std::fs::write(&runtime_cfg, "[]").map_err(|e| e.to_string())?;
+            return Ok(serde_json::json!({
+                "name": pkg.meta.name, "version": pkg.meta.version, "type": "runtime",
+                "patches_count": pkg.memory_patch_count(), "enabled_count": 0,
+            }));
+        }
+        return Err("mod is disabled".to_string());
+    }
+
+    let patcher_root = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let src_dir = mod_dir.as_ref().map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let install_report = pkg.apply_install_directives(&src_dir, &patcher_root).ok();
+
+    // Runtime-only (Auryn / AOB) mod: arm the client-launch patches, touch no archive.
+    if pkg.is_runtime_only() {
+        let data_dir = mabi_pack2::launcher::profile::data_dir();
+        let _ = std::fs::create_dir_all(&data_dir);
+        let runtime_cfg = data_dir.join("runtime_patches.json");
+        std::fs::write(&runtime_cfg, serde_json::to_string_pretty(&pkg.memory_patches).unwrap_or_default())
+            .map_err(|e| e.to_string())?;
+        let enabled = pkg.memory_patches.iter().filter(|p| p.enabled).count();
+        return Ok(serde_json::json!({
+            "name": pkg.meta.name, "version": pkg.meta.version, "type": "runtime",
+            "patches_count": pkg.memory_patch_count(), "enabled_count": enabled,
+            "install": install_report,
+        }));
+    }
+    let archive = archive.ok_or("an archive path is required for archive mods")?;
 
     let dir = mod_dir
 
@@ -6568,6 +7012,7 @@ fn apply_mod(
     use mabi_pack2::mod_file::FileAction;
 
     for entry in &pkg.files {
+        if !entry.enabled { skipped += 1; continue; }
 
         let rel = entry.archive_path.replace('\\', std::path::MAIN_SEPARATOR_STR);
 
@@ -7408,20 +7853,43 @@ async fn check_patch_version(game_path: String, session: Option<SessionInfo>) ->
         let local_hash = roots.local_hash();
         let local_manifest = local_hash.as_ref()
             .and_then(|h| std::fs::read(roots.patchdata.join(h)).ok().and_then(|b| patch::Manifest::parse(h, &b).ok()));
-        let local_version = local_manifest.as_ref().and_then(|m| get_managed_version(m.buildtime.round() as i64))
-            // No installed manifest (or no number for it): version.dat beside Client.exe,
-            // which mabi-patcher writes after each patch (Hyddwn's legacy ReadVersion).
-            .or_else(|| read_version_dat(&game_path));
 
         let mut session = session;
-        let (remote_hash, remote_version, remote_error) = match patch::remote_manifest_hash(session.as_mut()) {
-            Ok(h) if Some(&h) == local_hash.as_ref() => (Some(h), local_version, None),
-            Ok(h) => {
-                let v = patch::load_manifest(&roots, &h).ok()
-                    .and_then(|m| get_managed_version(m.buildtime.round() as i64));
-                (Some(h), v, None)
+        let (remote_hash, remote_error) = match patch::remote_manifest_hash(session.as_mut()) {
+            Ok(h) => (Some(h), None),
+            Err(e) => (None, Some(auth_err(e))),
+        };
+        let local_is_latest = local_hash.is_some() && local_hash == remote_hash;
+        let client_dir = client_dir_for(&game_path);
+        let local_dat = patch::read_version_dat_file(&client_dir.join("version.dat"))
+            .or_else(|| patch::read_version_dat(&roots));
+        let local_version = local_manifest.as_ref()
+            .and_then(|m| patch::lookup_managed_version(m.buildtime.round() as i64, local_dat, local_is_latest))
+            // No installed manifest (or no number for it): version.dat beside Client.exe,
+            // which mabi-patcher writes after each patch (Hyddwn's legacy ReadVersion).
+            .or(local_dat);
+        if local_is_latest {
+            if let Some(v) = local_version.filter(|&v| v > 0) {
+                let patchdata_dat = roots.patchdata.join("version.dat");
+                let root_dat = roots.install_root.join("version.dat");
+                let patchdata_stale = patchdata_dat.exists()
+                    && patch::read_version_dat_file(&patchdata_dat) != Some(v);
+                let root_stale = roots.install_root != roots.appdata
+                    && root_dat.exists()
+                    && patch::read_version_dat_file(&root_dat) != Some(v);
+                if local_dat != Some(v) || patchdata_stale || root_stale {
+                    patch::write_version_dat(&roots, v);
+                    if client_dir != roots.appdata {
+                        let _ = patch::write_version_dat_file(&client_dir.join("version.dat"), v);
+                    }
+                }
             }
-            Err(e) => (None, None, Some(auth_err(e))),
+        }
+        let remote_version = match &remote_hash {
+            Some(_) if local_is_latest => local_version,
+            Some(h) => patch::load_manifest(&roots, h).ok()
+                .and_then(|m| patch::lookup_managed_version(m.buildtime.round() as i64, None, true)),
+            None => None,
         };
         let relogin_required = remote_error.as_deref().is_some_and(|e| e.starts_with(RELOGIN_MARKER));
         let needs_update = match (&local_hash, &remote_hash) {
@@ -7555,9 +8023,28 @@ async fn patch_game_files(
     if let Err(msg) = post_hook {
         return Err(session_err(msg, &token_before, session.as_ref(), profile_id.as_deref()));
     }
-    let managed_version = get_managed_version(r.buildtime.round() as i64).unwrap_or(0);
+    let roots_for_ver = mabi_pack2::launcher::patch::GameRoots::resolve(&version_dir);
+    let managed_version = r
+        .managed_version
+        .or_else(|| {
+            mabi_pack2::launcher::patch::lookup_managed_version(
+                r.buildtime.round() as i64,
+                mabi_pack2::launcher::patch::read_version_dat(&roots_for_ver),
+                true,
+            )
+        })
+        .unwrap_or(0);
     if r.errors.is_empty() && !r.cancelled && managed_version > 0 {
-        write_version_dat(&version_dir, managed_version);
+        let client_dir = client_dir_for(&version_dir);
+        if client_dir != roots_for_ver.appdata {
+            let _ = mabi_pack2::launcher::patch::write_version_dat_file(
+                &client_dir.join("version.dat"),
+                managed_version,
+            );
+        }
+        if mabi_pack2::launcher::patch::read_version_dat(&roots_for_ver) != Some(managed_version) {
+            mabi_pack2::launcher::patch::write_version_dat(&roots_for_ver, managed_version);
+        }
     }
     let message = if r.cancelled { Some("Patch cancelled — run Update again to resume".to_string()) }
         else if r.need.is_empty() { Some("Game is already up to date".to_string()) }
@@ -7595,40 +8082,6 @@ fn client_dir_for(game_path: &str) -> std::path::PathBuf {
         .unwrap_or_else(|| mabi_pack2::launcher::patch::GameRoots::resolve(game_path).appdata)
 }
 
-/// version.dat beside Client.exe (u32 little-endian); None when missing or 0.
-fn read_version_dat(game_path: &str) -> Option<i64> {
-    let b = std::fs::read(client_dir_for(game_path).join("version.dat")).ok()?;
-    let v = u32::from_le_bytes(b.get(..4)?.try_into().ok()?);
-    (v > 0).then_some(v as i64)
-}
-
-/// Writes the game version (u32 little-endian) to version.dat beside the profile's
-/// Client.exe, as Nexon's old launcher did. Nexon's NXL manifest no longer lists
-/// the file (it stayed at 484), but older tools still read it.
-fn write_version_dat(game_path: &str, version: i64) {
-    let Ok(v) = u32::try_from(version) else { return };
-    let path = client_dir_for(game_path).join("version.dat");
-    match std::fs::write(&path, v.to_le_bytes()) {
-        Ok(()) => log::info!("[Patcher] Wrote version {} to {}", v, path.display()),
-        Err(e) => log::warn!("[Patcher] Could not write {}: {}", path.display(), e),
-    }
-}
-
-fn get_managed_version(buildtime: i64) -> Option<i64> {
-    let body = format!("Action=CV&buildtime={}", buildtime);
-    let resp = ureq::post("http://theproffessorslaboratory.net/api.php")
-        .timeout(std::time::Duration::from_secs(10))
-        .set("Content-Type", "application/x-www-form-urlencoded")
-        .send_string(&body)
-        .ok()?;
-    let text = resp.into_string().ok()?;
-    // The API answers <version>, or -<latest + 1> when the buildtime is newer than
-    // every build it knows ("assume an update on Nexon's side"; its author says to
-    // use the absolute value as the next version), or ERROR (parsed as None).
-    // The minus goes away once the site's list has the build.
-    text.trim().parse::<i64>().ok().map(i64::abs)
-}
-
 #[tauri::command]
 fn verify_game_files(game_path: String) -> Result<serde_json::Value, String> {
     use mabi_pack2::launcher::patch;
@@ -7655,9 +8108,13 @@ fn verify_game_files(game_path: String) -> Result<serde_json::Value, String> {
             _ => ok_count += 1,
         }
     }
-    let version = std::fs::read(roots.appdata.join("version.dat")).ok()
-        .filter(|b| b.len() >= 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).unwrap_or(0);
-    let managed_version = get_managed_version(manifest.buildtime.round() as i64).unwrap_or(version as i64);
+    let version = patch::read_version_dat(&roots).unwrap_or(0) as u32;
+    let managed_version = patch::lookup_managed_version(
+        manifest.buildtime.round() as i64,
+        (version > 0).then_some(version as i64),
+        false,
+    )
+    .unwrap_or(version as i64);
     Ok(serde_json::json!({
         "ok": missing.is_empty() && mismatched.is_empty(),
         "local_version": version,
@@ -8322,7 +8779,7 @@ pub fn run() {
 
             is_portable_mode, set_portable_mode, reset_config, wipe_registry_associations,
 
-            get_system_info, run_convert, get_app_exe_dir, open_log_file,
+            get_system_info, run_convert, get_app_exe_dir, open_log_file, open_folder,
 
             get_all_salts, is_ran_as_admin, register_associations, request_elevation,
 
@@ -8330,7 +8787,7 @@ pub fn run() {
 
             preview_loose_file, get_entry_bytes, read_loose_bytes, find_loose_texture,
 
-            get_mods_dir, list_mod_files, load_mod_file, get_mod_template, get_api_port, api_start, api_stop, nexon_login_webview,
+            get_mods_dir, list_mod_files, load_mod_file, set_mod_item_enabled, set_mod_enabled, sync_runtime_mod_patches, get_mod_template, get_api_port, api_start, api_stop, nexon_login_webview, clear_nexon_login,
 
             fetch_web_mods_catalog, install_web_mod, installed_web_mods_info, list_installed_web_mods, remove_web_mod, community_mod_connect, community_mod_disconnect, community_mod_sync, apply_mods_to_game,prepare_mods_cache,
             read_uotiara_install, set_uotiara_mods_installed,
@@ -8367,8 +8824,7 @@ pub fn run() {
 
             patch_pause, patch_resume, patch_scan, patch_check_all_installs,
 
-            launcher_import_browser, launcher_save_profile_session,
-            kanan_import::kanan_default_path, kanan_import::kanan_list_accounts, kanan_import::kanan_import_accounts, kanan_import::kanan_import_otp, kanan_import::hyddwn_list_accounts, kanan_import::hyddwn_import_accounts,
+            launcher_save_profile_session,
 
             shared_config_load, shared_config_save, fetch_news, open_external_url, reset_login_cache, set_tray_labels, hide_to_tray,
             get_start_with_windows, set_start_with_windows,
@@ -8392,5 +8848,7 @@ pub fn run() {
         });
 
 }
+
+
 
 

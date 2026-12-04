@@ -21,8 +21,8 @@ use std::io::Write;
 
 use super::{auth, config, cookies, detect, launch, news, patch, profile};
 
-pub const NAMES: [&str; 9] =
-    ["login", "login-otp", "config", "check-update", "update", "launch", "import-cookies", "news", "import-kanan"];
+pub const NAMES: [&str; 8] =
+    ["login", "login-otp", "config", "check-update", "update", "launch", "import-cookies", "news"];
 
 /// `--password-stdin`: read the account password from the first line of stdin.
 fn password_stdin_arg() -> Arg<'static> {
@@ -127,7 +127,6 @@ pub fn commands() -> Vec<Command<'static>> {
             Command::new("news")
                 .about("Print the Nexon Mabinogi news feed (title, url, date, image)")
                 .arg(product_id_arg()),
-            super::kanan_import::command(),
     ]
 }
 
@@ -140,9 +139,6 @@ fn apply_product_id(sub: &clap::ArgMatches) {
 
 /// Run a launcher subcommand; returns the process exit code.
 pub fn run(name: &str, sub: &clap::ArgMatches) -> Result<i32> {
-    if name == "import-kanan" {
-        return super::kanan_import::run_cli(sub);
-    }
     run_launcher_cmd(name, sub)
 }
 
@@ -713,7 +709,6 @@ mod tests {
         parse(&["launch", "-u", "a@b.c", "-p", "pw", "-c", "/g", "--remember", "--version", "--wait"]);
         parse(&["launch", "--profile", "main", "--game-path", "/g", "--no-wait", "--manifest"]);
         parse(&["launch", "--session-file", "/tmp/s.json", "--client", "/g"]);
-        parse(&["import-kanan", "--file", "C:/Kanan/profiles.dat", "--list"]);
         parse(&["login", "-u", "a@b.c", "--password-stdin"]);
         parse(&["launch", "-u", "a@b.c", "--password-stdin", "--no-wait"]);
 

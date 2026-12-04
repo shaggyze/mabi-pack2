@@ -9,7 +9,7 @@
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // ── Profile model ─────────────────────────────────────────────────────────────
 
@@ -45,6 +45,10 @@ pub struct Profile {
     /// Profile origin: "nexon", "hyddwn", "kanan", or "manual".
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub profile_type: String,
+    /// External launcher this profile was imported from (e.g. "nexon_launcher", "hyddwn", "kanan"),
+    /// or empty for profiles managed directly by mabi-patcher.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub imported_from: String,
     /// Per-profile device-id tag (a per-profile DeviceId). Hashed with the
     /// machine id to form this profile's deviceId, so two profiles never share
     /// one (which would make them invalidate each other). Empty = the legacy
@@ -86,6 +90,7 @@ impl Profile {
             created_at: unix_now(),
             last_login_at: 0,
             profile_type: "nexon".to_string(),
+            imported_from: String::new(),
             // New profiles get a distinct device-id tag (their name); legacy
             // profiles loaded from disk keep the empty tag → machine-only id.
             device_tag: name.to_string(),
@@ -147,6 +152,26 @@ impl Profile {
             self.session_expires_at == 0 || self.session_expires_at > now.saturating_sub(60)
         }
     }
+
+    /// External launcher this profile was imported from, if any.
+    pub fn imported_source(&self) -> Option<&str> {
+        if !self.imported_from.is_empty() {
+            Some(self.imported_from.as_str())
+        } else if matches!(self.profile_type.as_str(), "nexon_launcher" | "hyddwn" | "kanan") {
+            Some(self.profile_type.as_str())
+        } else if self.profile_type == "nexon"
+            && self.email.is_empty()
+            && self.name == "Nexon NA (Official)"
+        {
+            Some("nexon_launcher")
+        } else {
+            None
+        }
+    }
+
+    pub fn is_launcher_imported(&self) -> bool {
+        self.imported_source().is_some()
+    }
 }
 
 // ── Profile store ─────────────────────────────────────────────────────────────
@@ -172,17 +197,52 @@ struct KeySecret {
 impl ProfileStore {
     pub fn load() -> Result<Self> {
         let path = profiles_path()?;
-        if !path.exists() {
-            return Ok(Self::default());
+        Self::load_from(&path, crate::launcher::keystore::available())
+    }
+
+    fn load_from(path: &Path, use_keystore: bool) -> Result<Self> {
+        let bak = path.with_extension("json.bak");
+        let prev = path.with_extension("json.prev");
+        let mut store: Option<ProfileStore> = None;
+        let mut recovered_from_backup = false;
+
+        if path.exists() {
+            match std::fs::read_to_string(path)
+                .map_err(|e| anyhow!("{}", e))
+                .and_then(|text| serde_json::from_str::<ProfileStore>(&text).map_err(|e| anyhow!("{}", e)))
+            {
+                Ok(s) => store = Some(s),
+                Err(e) => {
+                    log::warn!("[Profile] {} is corrupt ({}); attempting recovery", path.display(), e);
+                    let quarantine = path.with_extension(format!("json.corrupt.{}", unix_now()));
+                    if std::fs::rename(path, &quarantine).is_err() {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
         }
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| anyhow!("Cannot read profiles.json: {}", e))?;
-        let mut store: ProfileStore =
-            serde_json::from_str(&text).map_err(|e| anyhow!("Corrupt profiles.json: {}", e))?;
+
+        if store.is_none() {
+            for candidate in [&bak, &prev] {
+                if !candidate.exists() {
+                    continue;
+                }
+                if let Ok(text) = std::fs::read_to_string(candidate) {
+                    if let Ok(s) = serde_json::from_str::<ProfileStore>(&text) {
+                        log::info!("[Profile] Recovered profiles from {}", candidate.display());
+                        store = Some(s);
+                        recovered_from_backup = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut store = store.unwrap_or_default();
         // Keychain-backed sessions: hydrate secrets out of the OS store, and
         // transparently migrate any plaintext tokens still sitting in the file.
-        if crate::launcher::keystore::available() {
-            let mut has_plaintext = false;
+        let mut has_plaintext = false;
+        if use_keystore {
             for p in &mut store.profiles {
                 if !p.session_token.is_empty() || p.session.is_some() {
                     // Plaintext secret still in the file: migrated below.
@@ -194,26 +254,24 @@ impl ProfileStore {
                     }
                 }
             }
-            if has_plaintext {
-                // First-load migration: move plaintext secrets into the keychain
-                // and rewrite the file. Per profile, a secret is only blanked in
-                // the file once its own keychain write succeeded, so a failed
-                // write keeps it in the file (retried next load) instead of
-                // losing it. Non-fatal if the rewrite fails (hydrated anyway).
-                let _ = store.write_file(true);
-            }
+        }
+        if recovered_from_backup || has_plaintext {
+            // Restore recovered backup (or rewrite after migrating plaintext secrets).
+            // Non-fatal if the rewrite fails (in-memory store is already usable).
+            let _ = store.write_file_to(path, use_keystore);
         }
         Ok(store)
     }
 
     pub fn save(&self) -> Result<()> {
-        self.write_file(crate::launcher::keystore::available())
+        let path = profiles_path()?;
+        self.write_file_to(&path, crate::launcher::keystore::available())
     }
 
-    /// Write profiles.json. When `strip_secrets` is set (keychain available),
-    /// session tokens are written to the keychain and blanked in the file.
-    fn write_file(&self, strip_secrets: bool) -> Result<()> {
-        let path = profiles_path()?;
+    /// Write profiles.json crash-safely with a flushed `.tmp`, `.bak` backup of the
+    /// previous valid file, and atomic replace. When `strip_secrets` is set
+    /// (keychain available), session tokens are written to the keychain and blanked.
+    fn write_file_to(&self, path: &Path, strip_secrets: bool) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -222,7 +280,26 @@ impl ProfileStore {
         } else {
             serde_json::to_string_pretty(self)?
         };
-        std::fs::write(&path, json)?;
+
+        if path.exists() {
+            if let Ok(existing_bytes) = std::fs::read(path) {
+                if serde_json::from_slice::<ProfileStore>(&existing_bytes).is_ok() {
+                    let bak_tmp = path.with_extension("json.bak.tmp");
+                    let bak = path.with_extension("json.bak");
+                    if let Err(e) = write_synced(&bak_tmp, &existing_bytes).and_then(|()| atomic_replace(&bak_tmp, &bak)) {
+                        log::warn!("[Profile] Failed to update backup {}: {}", bak.display(), e);
+                        let _ = std::fs::remove_file(&bak_tmp);
+                    }
+                }
+            }
+        }
+
+        let tmp = path.with_extension("json.tmp");
+        write_synced(&tmp, json.as_bytes())?;
+        if let Err(e) = atomic_replace(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -392,6 +469,10 @@ pub struct ProfileSummary {
     pub created_at: u64,
     pub last_login_at: u64,
     pub profile_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub imported_from: String,
+    #[serde(default)]
+    pub is_launcher_imported: bool,
     pub login_ip: String,
     pub login_port: u16,
     pub chat_ip: String,
@@ -414,6 +495,8 @@ impl From<&Profile> for ProfileSummary {
             created_at: p.created_at,
             last_login_at: p.last_login_at,
             profile_type: p.profile_type.clone(),
+            imported_from: p.imported_source().unwrap_or("").to_string(),
+            is_launcher_imported: p.is_launcher_imported(),
             login_ip: p.login_ip.clone(),
             login_port: p.login_port,
             chat_ip: p.chat_ip.clone(),
@@ -479,6 +562,35 @@ fn dirs_next() -> PathBuf {
 }
 
 // ── Utilities ─────────────────────────────────────────────────────────────────
+
+fn write_synced(dest: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(dest)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+fn atomic_replace(tmp: &Path, dest: &Path) -> Result<()> {
+    let prev = dest.with_extension("json.prev");
+    if prev.exists() {
+        let _ = std::fs::remove_file(&prev);
+    }
+    let had_dest = dest.exists();
+    if had_dest {
+        std::fs::rename(dest, &prev)?;
+    }
+    if let Err(e) = std::fs::rename(tmp, dest) {
+        if had_dest {
+            let _ = std::fs::rename(&prev, dest);
+        }
+        return Err(e.into());
+    }
+    if had_dest {
+        let _ = std::fs::remove_file(&prev);
+    }
+    Ok(())
+}
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -633,5 +745,100 @@ mod tests {
         assert_eq!(out.profiles[2].session_token, "");
         assert_eq!(written.len(), 1, "profiles without a secret are not written");
         assert!(written[0].1.contains("tok-a"));
+    }
+
+    #[test]
+    fn launcher_imported_origin_detection() {
+        let mut p1 = Profile::new("Custom Imported", "");
+        p1.imported_from = "nexon_launcher".into();
+        assert_eq!(p1.imported_source(), Some("nexon_launcher"));
+        assert!(p1.is_launcher_imported());
+        let s1 = ProfileSummary::from(&p1);
+        assert_eq!(s1.imported_from, "nexon_launcher");
+        assert!(s1.is_launcher_imported);
+
+        let mut legacy = Profile::new("Nexon NA (Official)", "");
+        legacy.profile_type = "nexon".into();
+        assert_eq!(legacy.imported_source(), Some("nexon_launcher"));
+        assert!(legacy.is_launcher_imported());
+
+        let mut hyddwn = Profile::new("MyServer", "");
+        hyddwn.profile_type = "hyddwn".into();
+        assert_eq!(hyddwn.imported_source(), Some("hyddwn"));
+        assert!(hyddwn.is_launcher_imported());
+
+        let manual = Profile::new("Main", "user@example.com");
+        assert_eq!(manual.imported_source(), None);
+        assert!(!manual.is_launcher_imported());
+        let s_manual = ProfileSummary::from(&manual);
+        assert_eq!(s_manual.imported_from, "");
+        assert!(!s_manual.is_launcher_imported);
+    }
+
+    #[test]
+    fn write_creates_backup_and_recovers_from_nul_corruption() {
+        let dir = std::env::temp_dir().join(format!("mabi-profile-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.json");
+
+        let mut store = ProfileStore::default();
+        let p1 = Profile::new("First", "a@example.com");
+        store.active_id = p1.id.clone();
+        store.upsert(p1);
+        store.write_file_to(&path, false).unwrap();
+        assert!(!path.with_extension("json.bak").exists());
+
+        // Second save creates .bak from the first valid profiles.json.
+        let p2 = Profile::new("Second", "b@example.com");
+        store.upsert(p2);
+        store.write_file_to(&path, false).unwrap();
+        assert!(path.with_extension("json.bak").is_file());
+
+        // Simulate NTFS NUL-corruption of profiles.json.
+        std::fs::write(&path, vec![0u8; 1620]).unwrap();
+        let recovered = ProfileStore::load_from(&path, false).unwrap();
+        assert_eq!(recovered.profiles.len(), 1);
+        assert_eq!(recovered.profiles[0].name, "First");
+        // Corrupt file was quarantined and profiles.json was restored.
+        let corrupt_files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert_eq!(corrupt_files.len(), 1);
+        assert!(serde_json::from_str::<ProfileStore>(&std::fs::read_to_string(&path).unwrap()).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_without_backup_quarantines_and_starts_fresh() {
+        let dir = std::env::temp_dir().join(format!("mabi-profile-nul-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.json");
+
+        std::fs::write(&path, vec![0u8; 1620]).unwrap();
+        let mut store = ProfileStore::load_from(&path, false).unwrap();
+        assert!(store.profiles.is_empty());
+        assert!(!path.exists());
+
+        let corrupt_files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert_eq!(corrupt_files.len(), 1);
+
+        // Immediately saving a new profile succeeds cleanly.
+        let p = Profile::new("Recovered", "");
+        store.upsert(p);
+        store.write_file_to(&path, false).unwrap();
+        let reloaded = ProfileStore::load_from(&path, false).unwrap();
+        assert_eq!(reloaded.profiles.len(), 1);
+        assert_eq!(reloaded.profiles[0].name, "Recovered");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

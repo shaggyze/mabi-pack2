@@ -158,7 +158,7 @@ const TOOLS: &[Tool] = &[
         description: "Update the shared patcher config (hooks + ignore list); omitted fields keep their value.",
         params: &[("ignore", "array", false, "Ignore patterns"), ("hooks", "object", false, "before_patch/after_patch/before_launch/after_launch commands")] },
     Tool { name: "import_cookies", path: "/api/v1/launcher/import/cookies", kind: Kind::Login,
-        description: "Import a Nexon session from the user's browsers (Firefox/Chrome/Edge/Brave) and save it to a profile. Reports v20_found when Chrome 127+ blocks decryption.",
+        description: "Import a Nexon session from the user's browsers (Firefox/Chrome/Edge/Brave/Opera/Opera GX) and save it to a profile. Reports v20_found when Chrome 127+ blocks decryption.",
         params: &[PROFILE] },
     Tool { name: "news", path: "/api/v1/launcher/news", kind: Kind::Get,
         description: "Nexon Mabinogi news feed (title, url, date, image).",

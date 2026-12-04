@@ -1,6 +1,6 @@
 [package]
 name = "mabi-patcher"
-version = "2.0.13"
+version = "2.0.14"
 description = "mabi-patcher: Mabinogi Archive & Patcher Suite"
 authors = ["ShaggyZE <shaggyze@gmail.com>"]
 edition = "2021"
@@ -21,6 +21,7 @@ serde_json = "1"
 mabi_pack2 = { package = "mabi-pack2-core", path = "../.." }
 anyhow = "1"
 log = "0.4"
+chrono = "0.4"
 simplelog = "0.12"
 image = { version = "0.25", default-features = false, features = ["dds", "png"] }
 image_dds = "0.7"

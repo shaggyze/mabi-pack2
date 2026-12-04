@@ -85,8 +85,8 @@ fn test_mods_list_endpoint_returns_ok_even_when_dir_missing() {
 #[test]
 fn test_mod_file_read_returns_raw_toml_text() {
     let stop = start_server(17416);
-    // mod-file only serves files from the mods folder next to the running exe.
-    let mods = std::env::current_exe().unwrap().parent().unwrap().join("mods");
+    // mod-file serves files from the workspace mods folder when running under target/.
+    let mods = std::env::current_dir().unwrap().join("mods");
     std::fs::create_dir_all(&mods).unwrap();
     let path = mods.join(format!("api_mod_file_read_{}.mod", std::process::id()));
     std::fs::write(&path, "[meta]\nname = \"test\"\nversion = \"1.0.0\"\n").unwrap();

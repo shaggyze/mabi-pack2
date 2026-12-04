@@ -163,6 +163,10 @@ interface Config {
     minimize_to_tray: boolean;
     /** Mirror the uotiara installer's mod checkboxes with website mods, both ways. */
     uotiara_sync: boolean;
+    mod_install_data: boolean;
+    mod_install_it: boolean;
+    mod_install_pack: boolean;
+    mod_install_mod_files: boolean;
 }
 
 /** `read_uotiara_install`: the installer's registry record and the latest release. */
@@ -354,6 +358,10 @@ class App {
         product_id: 10200,
         minimize_to_tray: false,
         uotiara_sync: true,
+        mod_install_data: false,
+        mod_install_it: true,
+        mod_install_pack: false,
+        mod_install_mod_files: true,
     };
     private sharedConfig: SharedConfig = { ignore: [], hooks: {} };
     /** Settles once the active profile's stored session has been restored (or not). */
@@ -822,6 +830,7 @@ class App {
         const mainTitle = document.getElementById("main-title");
         if (mainTitle) mainTitle.textContent = this.t("title");
         this.applyVersionLabels();
+        this.updateModsProfileTarget();
 
         // Run buttons whose IDs don't match locale keys
         const runBtnMap: [string, string][] = [
@@ -863,6 +872,7 @@ class App {
         // Server dropdown labels and the launcher title/status follow the language too.
         this.renderServers();
         this.applyServerToUI();
+        this.syncLauncherLoginButton();
 
         // Browse buttons
         document.querySelectorAll<HTMLElement>('[data-tooltip="tooltip_browse"]').forEach(el => {
@@ -1850,7 +1860,16 @@ class App {
             const maxWorkers = this.config.patcher_max_workers ?? 10;
             const parallelOps = this.config.parallel_ops ?? true;
             if (!this.launcherSession) {
-                throw new Error(this.t("patcher_err_login_first"));
+                const msg = this.t("patcher_err_login_first");
+                if (wrap) wrap.style.display = "none";
+                if (pipeCard) pipeCard.style.display = "none";
+                if (stopBtn) stopBtn.style.display = "none";
+                this.setPatchPaused(false, true);
+                setText(msg, false);
+                this.log(`${this.t("log_tag_patcher")} ${msg}`, "warn");
+                this.finishPatchJob(job, msg);
+                this.switchToLauncherTab();
+                return false;
             }
             await this.loadSharedConfig();
             const res = await invoke("patch_game_files", {
@@ -1909,6 +1928,8 @@ class App {
             this.setPatchPaused(false, true);
             if (this.isReloginError(e)) {
                 setText(this.t("launcher_session_expired"), false);
+                this.finishPatchJob(job, jobError);
+                this.switchToLauncherTab();
                 await this.promptRelogin(this.cleanErr(e));
                 return false;
             }
@@ -2291,6 +2312,7 @@ class App {
         document.getElementById("btn-mods-view-online")?.classList.toggle("active", remote);
         const toolbar = document.getElementById("mods-online-toolbar");
         if (toolbar) toolbar.style.display = remote ? "" : "none";
+        document.getElementById("mods-list")?.classList.toggle("mods-files-disabled", !remote && this.config.mod_install_mod_files === false);
         this.renderSiteAccount();
     }
 
@@ -2309,6 +2331,7 @@ class App {
 
     private async refreshModsList() {
         this.syncModsViewUI();
+        this.updateModsProfileTarget();
         if (this.modBrowserMode === 'remote') {
             await this.refreshRemoteMods();
             return;
@@ -2317,6 +2340,7 @@ class App {
         const empty = document.getElementById("mods-empty");
         const path  = document.getElementById("mods-path");
         if (!list) return;
+        list.classList.toggle("mods-files-disabled", this.config.mod_install_mod_files === false);
         list.querySelectorAll(".mod-item").forEach(el => el.remove());
         if (empty) { empty.textContent = this.t("mods_empty_local"); empty.style.display = ""; }
         try {
@@ -2324,6 +2348,8 @@ class App {
             const mods = await invoke("list_mod_files") as Array<{
                 file: string; name: string; version?: string; author?: string;
                 description?: string; tags?: string[]; file_count: number; is_public: boolean; error?: string;
+                mod_type: string; memory_patch_count: number; enabled: boolean;
+                items: Array<{ kind: string; name: string; enabled: boolean; category?: string; description?: string }>;
             }>;
             if (this.modBrowserMode !== 'local') return; // switched views while loading
             if (path) path.textContent = dir;
@@ -2331,48 +2357,153 @@ class App {
             if (empty) empty.style.display = mods.length === 0 ? "" : "none";
             // .mod metadata is user-supplied: build rows with textContent only.
             for (const m of mods) {
-                const el = elText("div", "mod-item");
                 if (m.error) {
+                    const el = elText("div", "mod-item");
                     el.append(elText("span", "mod-item-name", m.file), elText("span", "mod-item-err", m.error));
-                } else {
-                    const header = elText("div", "mod-item-header");
-                    header.append(elText("span", "mod-item-name", m.name));
-                    if (m.is_public) header.append(elText("span", "mod-item-badge-pub", this.t("mod_public")));
-                    const btn = elText("button", "tab-btn mod-apply-btn", this.t("mod_apply"));
-                    btn.style.marginLeft = "auto";
-                    btn.addEventListener("click", async () => {
-                        await this.applyModFromDashboard(dir + "/" + m.file);
-                    });
-                    header.append(btn);
-                    // Optional: share the .mod as a community mod on the website account.
-                    if (isTauri()) {
-                        const up = elText("button", "tab-btn", this.t("mods_upload"));
-                        up.dataset.tooltip = "tooltip_mods_upload";
-                        up.addEventListener("click", async () => {
-                            if (!this.siteAccount) await this.refreshSiteAccount();
-                            if (!this.siteAccount) { this.log(this.t("mods_upload_signin"), "warn"); return; }
-                            up.disabled = true;
-                            try {
-                                const status = await invoke("site_upload_mod", {
-                                    path: dir + "/" + m.file, title: m.name, creator: m.author ?? "",
-                                    description: m.description ?? "", version: m.version ?? "", category: (m.tags ?? [])[0] ?? "",
-                                }) as string;
-                                this.log(this.t(status === "pending" ? "log_mods_uploaded_pending" : "log_mods_uploaded", [m.name]), "success");
-                            } catch (e) {
-                                this.log(this.t("log_mods_upload_failed", [m.name, String(e)]), "error");
-                            } finally {
-                                up.disabled = false;
-                            }
-                        });
-                        header.append(up);
-                    }
-                    const byline = [m.version, m.author].filter(Boolean) as string[];
-                    byline.push(this.t("mod_file_count", [String(m.file_count)]));
-                    const meta = elText("div", "mod-item-meta", byline.join(" · "));
-                    for (const tag of m.tags ?? []) meta.append(elText("span", "mod-tag", tag));
-                    el.append(header, meta);
-                    if (m.description) el.append(elText("div", "mod-item-desc", m.description));
+                    list.insertBefore(el, empty);
+                    continue;
                 }
+                // Collapsed by default: a <details> whose summary shows the name,
+                // item count, and a quick enable/disable switch.
+                const el = document.createElement("details");
+                el.className = "mod-item";
+                el.classList.toggle("mod-disabled", !m.enabled);
+                const summary = document.createElement("summary");
+                summary.className = "mod-item-header";
+                summary.append(elText("span", "mod-item-name", m.name));
+                const countEl = elText("span", "mod-item-count", "");
+                const updateCount = () => {
+                    const enabledCount = m.items.filter(it => it.enabled).length;
+                    const label = enabledCount < m.items.length ? `${enabledCount}/${m.items.length}` : String(m.items.length);
+                    countEl.textContent = this.t("mods_item_count", [label]);
+                };
+                updateCount();
+                summary.append(countEl);
+                if (m.is_public) summary.append(elText("span", "mod-item-badge-pub", this.t("mod_public")));
+
+                const swLabel = document.createElement("label");
+                swLabel.className = "switch switch-sm mod-item-switch";
+                swLabel.dataset.tooltip = "tooltip_mod_quick_toggle";
+                swLabel.addEventListener("click", e => e.stopPropagation());
+                const swInput = document.createElement("input");
+                swInput.type = "checkbox";
+                swInput.checked = m.enabled;
+                const swSlider = document.createElement("span");
+                swSlider.className = "slider";
+                swLabel.append(swInput, swSlider);
+                swInput.addEventListener("change", async () => {
+                    swInput.disabled = true;
+                    try {
+                        await invoke("set_mod_enabled", { file: m.file, enabled: swInput.checked });
+                        m.enabled = swInput.checked;
+                        el.classList.toggle("mod-disabled", !m.enabled);
+                        if (m.mod_type === "runtime" || m.mod_type === "hybrid") {
+                            await invoke("sync_runtime_mod_patches", { modFilesEnabled: this.config.mod_install_mod_files !== false });
+                        }
+                        const idMatch = m.file.match(/^MOD(\d{4})/i) || m.name.match(/^MOD(\d{4})/i);
+                        if (idMatch) {
+                            const numId = parseInt(idMatch[1], 10);
+                            await this.mirrorToUotiara(numId, swInput.checked);
+                        }
+                        this.scheduleApplyMods();
+                    } catch (err) {
+                        swInput.checked = m.enabled;
+                        this.log(this.t("mods_toggle_failed", [m.name, String(err)]), "error");
+                    } finally {
+                        swInput.disabled = false;
+                    }
+                });
+                summary.append(swLabel);
+                el.append(summary);
+
+                const body = elText("div", "mod-item-body");
+                const actions = elText("div", "mod-actions-row");
+                const btn = elText("button", "tab-btn mod-apply-btn", this.t("mod_apply"));
+                btn.addEventListener("click", async () => {
+                    await this.applyModFromDashboard(dir + "/" + m.file, m.mod_type);
+                });
+                actions.append(btn);
+                if (isTauri()) {
+                    const up = elText("button", "tab-btn", this.t("mods_upload"));
+                    up.dataset.tooltip = "tooltip_mods_upload";
+                    up.addEventListener("click", async () => {
+                        if (!this.siteAccount) await this.refreshSiteAccount();
+                        if (!this.siteAccount) { this.log(this.t("mods_upload_signin"), "warn"); return; }
+                        up.disabled = true;
+                        try {
+                            const status = await invoke("site_upload_mod", {
+                                path: dir + "/" + m.file, title: m.name, creator: m.author ?? "",
+                                description: m.description ?? "", version: m.version ?? "", category: (m.tags ?? [])[0] ?? "",
+                            }) as string;
+                            this.log(this.t(status === "pending" ? "log_mods_uploaded_pending" : "log_mods_uploaded", [m.name]), "success");
+                        } catch (e) {
+                            this.log(this.t("log_mods_upload_failed", [m.name, String(e)]), "error");
+                        } finally {
+                            up.disabled = false;
+                        }
+                    });
+                    actions.append(up);
+                }
+                const mkToggleAll = (target: boolean, label: string) => {
+                    const b = elText("button", "tab-btn", label) as HTMLButtonElement;
+                    b.addEventListener("click", async () => {
+                        b.disabled = true;
+                        const cbs = el.querySelectorAll<HTMLInputElement>(".mod-sub-item input[type=checkbox]");
+                        for (let i = 0; i < m.items.length; i++) {
+                            const it = m.items[i];
+                            if (it.enabled === target) continue;
+                            try { await invoke("set_mod_item_enabled", { file: m.file, kind: it.kind, name: it.name, enabled: target }); it.enabled = target; if (cbs[i]) cbs[i].checked = target; }
+                            catch (e) { this.log(this.t("mods_toggle_failed", [it.name, String(e)]), "error"); }
+                        }
+                        updateCount();
+                        if (m.enabled && (m.mod_type === "runtime" || m.mod_type === "hybrid")) {
+                            await invoke("sync_runtime_mod_patches", { modFilesEnabled: this.config.mod_install_mod_files !== false }).catch(() => {});
+                        }
+                        b.disabled = false;
+                    });
+                    return b;
+                };
+                actions.append(mkToggleAll(true, "Select all"));
+                actions.append(mkToggleAll(false, "Select none"));
+                body.append(actions);
+
+                const byline = [m.version, m.author].filter(Boolean) as string[];
+                const meta = elText("div", "mod-item-meta", byline.join(" · "));
+                for (const tag of m.tags ?? []) meta.append(elText("span", "mod-tag", tag));
+                body.append(meta);
+                if (m.description) body.append(elText("div", "mod-item-desc", m.description));
+
+                // One toggle per inner mod (AOB patch or file op); persists into the .mod.
+                for (const it of m.items) {
+                    const row = elText("label", "mod-sub-item") as HTMLLabelElement;
+                    const cb = document.createElement("input");
+                    cb.type = "checkbox";
+                    cb.checked = it.enabled;
+                    cb.addEventListener("change", async () => {
+                        cb.disabled = true;
+                        try {
+                            await invoke("set_mod_item_enabled", { file: m.file, kind: it.kind, name: it.name, enabled: cb.checked });
+                            it.enabled = cb.checked;
+                            updateCount();
+                            if (m.enabled && it.kind === "patch") {
+                                await invoke("sync_runtime_mod_patches", { modFilesEnabled: this.config.mod_install_mod_files !== false }).catch(() => {});
+                            }
+                        } catch (e) {
+                            cb.checked = it.enabled;
+                            this.log(this.t("mods_toggle_failed", [it.name, String(e)]), "error");
+                        } finally {
+                            cb.disabled = false;
+                        }
+                    });
+                    row.append(cb);
+                    row.append(elText("span", "mod-sub-kind", this.t(it.kind === "patch" ? "mod_kind_patch" : "mod_kind_file")));
+                    row.append(elText("span", "mod-sub-name", it.name));
+                    if (it.category) row.append(elText("span", "mod-tag", it.category));
+                    if (it.description) row.append(elText("span", "mod-sub-desc", it.description));
+                    body.append(row);
+                }
+
+                el.append(body);
                 list.insertBefore(el, empty);
             }
         } catch (e) {
@@ -2855,8 +2986,16 @@ class App {
         return el;
     }
 
-    private async applyModFromDashboard(modFilePath: string) {
+    private async applyModFromDashboard(modFilePath: string, modType?: string) {
         try {
+            const toml = await invoke("load_mod_file", { path: modFilePath }) as string;
+            const modDir = modFilePath.replace(/[\\/][^\\/]+$/, "");
+            // Runtime/AOB mods have no archive: arm the patches, no file dialog.
+            if (modType === "runtime") {
+                const result = await invoke("apply_mod", { modToml: toml, archive: null, key: null, modDir }) as any;
+                alert(this.t("mod_armed_summary", [String(result.name), String(result.enabled_count), String(result.patches_count)]));
+                return;
+            }
             const { open } = await import("./platform/dialog");
             const archivePath = await open({
                 title: this.t("dlg_select_target_archive"),
@@ -2864,8 +3003,6 @@ class App {
             });
             if (!archivePath) return;
             const archStr = typeof archivePath === "string" ? archivePath : (archivePath as any).path ?? (archivePath as any[])[0];
-            const toml = await invoke("load_mod_file", { path: modFilePath }) as string;
-            const modDir = modFilePath.replace(/[\\/][^\\/]+$/, "");
             const result = await invoke("apply_mod", {
                 modToml: toml,
                 archive: archStr,
@@ -2914,8 +3051,40 @@ class App {
         return this.applyModsLast;
     }
 
+    /** Resolve the target game folder from the selected launcher profile, falling back to patcher_game_path. */
+    private activeModsGamePath(): { path: string; profileName: string | null } {
+        const profile = this.launcherProfiles.find(p => p.id === this.activeProfileId);
+        const profileDir = typeof profile?.client_dir === "string" ? profile.client_dir.trim() : "";
+        if (profileDir) {
+            return { path: profileDir, profileName: profile?.name || null };
+        }
+        return { path: (this.config.patcher_game_path || "").trim(), profileName: null };
+    }
+
+    private updateModsProfileTarget() {
+        const el = document.getElementById("mods-profile-target");
+        if (!el) return;
+        const { path, profileName } = this.activeModsGamePath();
+        if (!path) {
+            el.textContent = this.t("mods_profile_target_none");
+            el.title = "";
+            return;
+        }
+        el.textContent = profileName ? this.t("mods_profile_target", [profileName, path]) : path;
+        el.title = path;
+    }
+
+    private modInstallMethods() {
+        return {
+            data_folder: !!this.config.mod_install_data,
+            it_package: this.config.mod_install_it !== false,
+            pack_package: !!this.config.mod_install_pack,
+            mod_files: this.config.mod_install_mod_files !== false,
+        };
+    }
+
     private async applyModsRun() {
-        const gp = this.config.patcher_game_path;
+        const { path: gp } = this.activeModsGamePath();
         if (!gp) { this.log(this.t("log_mods_apply_no_game"), "warn"); return; }
         const btn = document.getElementById("btn-apply-mods-game") as HTMLButtonElement | null;
         // A click and the timer can overlap; the button comes back after the last run.
@@ -2923,9 +3092,14 @@ class App {
         if (btn) btn.disabled = true;
         this.log(this.t("log_mods_applying"), "info");
         try {
-            const r = await invoke<{ archive: string; mods: number; files: number; skipped: string[] }>("apply_mods_to_game", { gamePath: gp });
+            const methods = this.modInstallMethods();
+            const r = await invoke<{ archive: string; mods: number; files: number; skipped: string[] }>("apply_mods_to_game", { gamePath: gp, methods });
             for (const s of r.skipped) this.log(this.t("log_mods_apply_skipped", [s]), "warn");
-            this.log(this.t("log_mods_applied", [String(r.mods), String(r.files), r.archive]), "success");
+            if (!r.archive && r.mods === 0 && r.files === 0) {
+                this.log(this.t("log_mods_apply_none_selected"), "info");
+            } else {
+                this.log(this.t("log_mods_applied", [String(r.mods), String(r.files), r.archive]), "success");
+            }
         } catch (e) {
             this.log(this.t("log_mods_apply_failed", [String(e)]), "error");
         } finally {
@@ -2934,12 +3108,66 @@ class App {
     }
 
     private setupModsActions() {
-        this.communityFirstSync = setupCommunityMods((key, args) => this.t(key, args), (message, level) => this.log(message, level), url => this.openInBrowserTab(url), () => this.scheduleApplyMods());
+        this.communityFirstSync = setupCommunityMods(
+            (key, args) => this.t(key, args),
+            (message, level) => this.log(message, level),
+            url => this.openInBrowserTab(url),
+            () => {
+                this.scheduleApplyMods();
+                if (this.modBrowserMode === 'local') void this.refreshModsList();
+            }
+        );
+
+        const dataEl = document.getElementById("mod-method-data") as HTMLInputElement | null;
+        const itEl = document.getElementById("mod-method-it") as HTMLInputElement | null;
+        const packEl = document.getElementById("mod-method-pack") as HTMLInputElement | null;
+        const modFilesEl = document.getElementById("mod-method-mod-files") as HTMLInputElement | null;
+        const fmtSel = document.getElementById("mods-format") as HTMLSelectElement | null;
+
+        if (dataEl) dataEl.checked = !!this.config.mod_install_data;
+        if (itEl) itEl.checked = this.config.mod_install_it !== false;
+        if (packEl) packEl.checked = !!this.config.mod_install_pack;
+        if (modFilesEl) modFilesEl.checked = this.config.mod_install_mod_files !== false;
+
+        const syncFormatDropdown = () => {
+            if (!fmtSel) return;
+            const itOn = this.config.mod_install_it !== false;
+            const packOn = !!this.config.mod_install_pack;
+            if (packOn && !itOn) fmtSel.value = "pack";
+            else if (itOn && !packOn) fmtSel.value = "it";
+        };
+        syncFormatDropdown();
+
+        const onArchiveMethodChange = () => {
+            if (dataEl) this.config.mod_install_data = dataEl.checked;
+            if (itEl) this.config.mod_install_it = itEl.checked;
+            if (packEl) this.config.mod_install_pack = packEl.checked;
+            this.saveConfig();
+            syncFormatDropdown();
+            this.scheduleApplyMods();
+        };
+        dataEl?.addEventListener("change", onArchiveMethodChange);
+        itEl?.addEventListener("change", onArchiveMethodChange);
+        packEl?.addEventListener("change", onArchiveMethodChange);
+
+        modFilesEl?.addEventListener("change", () => {
+            const enabled = modFilesEl.checked;
+            this.config.mod_install_mod_files = enabled;
+            this.saveConfig();
+            if (this.modBrowserMode === "local") {
+                document.getElementById("mods-list")?.classList.toggle("mods-files-disabled", !enabled);
+            }
+            if (isTauri()) {
+                invoke("sync_runtime_mod_patches", { modFilesEnabled: enabled })
+                    .catch(e => this.log(String(e), "warn"));
+            }
+        });
+        this.updateModsProfileTarget();
         document.getElementById("btn-apply-mods-game")?.addEventListener("click", () => void this.applyModsToGame());
         document.getElementById("btn-open-mods-dir")?.addEventListener("click", async () => {
             try {
                 const dir = await invoke("get_mods_dir") as string;
-                await invoke("execute_terminal_command", { command: `explorer "${dir}"` });
+                await invoke("open_folder", { path: dir });
                 this.log(this.t("log_mods_opened_dir", [dir]), "info");
             } catch (e) { this.log(this.t("log_mods_open_dir_failed", [String(e)]), "error"); }
         });
@@ -4166,6 +4394,8 @@ class App {
      *  A refresh also renews the NxLSession: store it on the active profile with its new expiry. */
     private keepRefreshedSession(session: any): void {
         if (!session || !this.launcherSession) return;
+        // Guard: ignore a refresh of a DIFFERENT account so a background autologin of another profile cannot hijack the active launch session or overwrite another profile token.
+        if (this.launcherSession.hashed_user_id && session.hashed_user_id && this.launcherSession.hashed_user_id !== session.hashed_user_id) return;
         const expiresIn = session.refreshed_expires_in;
         if (expiresIn) {
             // Persist once; don't send the marker back on later calls.
@@ -4200,9 +4430,6 @@ class App {
         document.getElementById("btn-launcher-logout")?.addEventListener("click", () => this.launcherDoLogout());
         document.getElementById("btn-launcher-launch")?.addEventListener("click", () => this.launcherDoLaunch());
         document.getElementById("btn-launcher-import-session")?.addEventListener("click", () => this.launcherImportSession());
-        document.getElementById("btn-launcher-import-browser")?.addEventListener("click", () => this.launcherImportBrowser());
-        document.getElementById("btn-launcher-import-kanan")?.addEventListener("click", () => this.launcherImportKanan());
-        document.getElementById("btn-launcher-import-hyddwn")?.addEventListener("click", () => this.launcherImportHyddwn());
         document.getElementById("btn-launcher-installs")?.addEventListener("click", () => this.checkAllInstalls("launcher-installs-panel"));
         document.getElementById("btn-reset-login-cache")?.addEventListener("click", async () => {
             // Clearing the WebView2 profile also wipes this page's local storage
@@ -4259,6 +4486,10 @@ class App {
         // Profile buttons
         document.getElementById("btn-profile-detect")?.addEventListener("click", () => this.detectLauncherProfiles());
         document.getElementById("btn-profile-new")?.addEventListener("click", () => this.openProfileEditor("new"));
+        document.getElementById("btn-profile-edit")?.addEventListener("click", () => {
+            if (this.activeProfileId) this.openProfileEditor("edit");
+            else this.setLauncherStatus(this.t("launcher_no_profiles"), "error");
+        });
         document.getElementById("btn-profile-delete")?.addEventListener("click", () => this.deleteActiveProfile());
         document.getElementById("btn-profile-save")?.addEventListener("click", () => this.saveProfileEditor());
         document.getElementById("btn-profile-cancel")?.addEventListener("click", () => this.closeProfileEditor());
@@ -4342,7 +4573,7 @@ class App {
             // An official profile that was never signed in can't launch: start on one that
             // is signed in instead (the user can still pick any profile).
             const signedIn = (p: any) => p?.is_official !== false && p.session_valid && !this.profileSessionExpired(p);
-            if (active && active.is_official !== false && !active.has_session) {
+            if (!storedActiveId && active && active.is_official !== false && !active.has_session) {
                 active = this.launcherProfiles.find(signedIn) || active;
             }
             if (active) this.activeProfileId = active.id;
@@ -4370,9 +4601,10 @@ class App {
                         if (el && !el.value) el.value = info.client_dir;
                     }
                 } catch (_) {}
+                this.updateModsProfileTarget();
             }
-        } catch {
-            // No profiles yet or backend not available — silent
+        } catch (e) {
+            this.log(`${this.t("log_tag_launcher")} ${this.t("launcher_detect_failed", [String(e)])}`, "warn");
         }
     }
 
@@ -4549,6 +4781,25 @@ class App {
             this.applyServerToUI();
         }
         this.showLaunchFolder();
+        this.updateModsProfileTarget();
+        this.syncLauncherLoginButton();
+    }
+
+    private activeProfile(): any | null {
+        return this.launcherProfiles.find(p => p.id === this.activeProfileId) ?? null;
+    }
+
+    private syncLauncherLoginButton() {
+        const active = this.activeProfile();
+        const btnText = document.getElementById("btn-launcher-login-text");
+        const hint = document.getElementById("launcher-login-hint");
+        const isNexonImported = !!active?.is_launcher_imported && active.imported_from === "nexon_launcher";
+        if (btnText) {
+            btnText.textContent = this.t(isNexonImported ? "btn_launcher_refresh_imported" : "btn_launcher_login_nexon");
+        }
+        if (hint) {
+            hint.textContent = this.t(isNexonImported ? "launcher_imported_login_hint" : "launcher_login_hint");
+        }
     }
 
     /** Game folder of the selected profile, under the Client Profile dropdown. */
@@ -4744,15 +4995,22 @@ class App {
      *  autologin can't renew. True when the profile is now signed in. */
     private async restoreProfileSession(profile: any): Promise<boolean> {
         this.restoreReloginDetail = null;
-        // An expired session is still tried: the backend asks Nexon to renew it.
-        if (profile?.is_official === false || !profile?.has_session) return false;
+        // An expired session is still tried: the backend asks Nexon to renew it,
+        // and imported Nexon Launcher profiles can pull a fresh session from the launcher.
+        if (profile?.is_official === false || (!profile?.has_session && !profile?.is_launcher_imported)) return false;
         try {
             const r = await invoke("launcher_restore_session", { id: profile.id }) as {
-                session: any; expiresIn?: number; maintenance?: { end: number; title: string };
+                session: any; expiresIn?: number; refreshedFrom?: string; maintenance?: { end: number; title: string };
             };
             if (!r?.session) return false;
             this.launcherSession = r.session;
+            profile.has_session = true;
+            profile.session_valid = true;
             if (r.expiresIn) this.noteProfileExpiry(profile.id, r.expiresIn);
+            if (r.refreshedFrom) {
+                this.renderProfileSelect();
+                this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_refreshed_from_source", [profile.name || "?", r.refreshedFrom])}`, "info");
+            }
             this.updateLauncherUI(true);
             if (r.maintenance) {
                 // Nexon refuses every session during maintenance: this one is kept.
@@ -4817,6 +5075,10 @@ class App {
             const data = await invoke("launcher_load_profile", { id: profileId }) as any;
             const token = data.session_token_for_autologin;
             if (!token) {
+                const p = this.launcherProfiles.find(x => x.id === profileId);
+                if (p?.imported_from === "nexon_launcher") {
+                    throw new Error("no saved session token");
+                }
                 if (!this.noAutologinToken.has(profileId)) this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_autologin_no_token")}`, "warn");
                 this.noAutologinToken.add(profileId);
                 return;
@@ -4838,6 +5100,19 @@ class App {
             }).catch(() => {});
             this.noteProfileExpiry(profileId, this.sessionSecs(result.expiresIn, 86400));
         } catch (e: any) {
+            const p = this.launcherProfiles.find(x => x.id === profileId);
+            if (p?.imported_from === "nexon_launcher") {
+                try {
+                    const imp = await invoke("launcher_import_session", { profileId }) as { session: any; expiresIn?: number };
+                    await this.adoptImportedSession(imp.session, imp.expiresIn);
+                    this.setLauncherStatus(this.t("launcher_session_imported"), "ok");
+                    this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_refreshed_from_source", [p.name || profileId, "nexon_launcher"])}`, "info");
+                    this.fetchLauncherVersion();
+                    return;
+                } catch (impErr) {
+                    e = `${e} (${impErr})`;
+                }
+            }
             this.setLauncherStatus(this.t("launcher_autologin_failed", [String(e)]), "error");
             this.log(`${this.t("log_tag_launcher")} ${this.t("launcher_autologin_failed", [String(e)])}`, "error");
         }
@@ -4885,19 +5160,24 @@ class App {
         const chatPort = prev?.chat_port || null;
 
         if (!name) { this.setLauncherStatus(this.t("launcher_profile_name_required"), "error"); return; }
+        if (!clientDir) { this.setLauncherStatus(this.t("launcher_folder_required"), "error"); return; }
 
         const id = this.profileEditorMode === "edit" ? this.activeProfileId : null;
 
         try {
             const newId = await invoke("launcher_save_profile", {
                 id, name, email, clientDir, autoLogin,
-                profileType: prev?.profile_type || "nexon",
+                profileType: prev?.profile_type || "manual",
+                importedFrom: prev?.imported_from || null,
                 loginIp, loginPort, chatIp, chatPort,
                 isOfficial: !useCustom,
             }) as string;
             this.activeProfileId = newId;
             (document.getElementById("launcher-client-dir") as HTMLInputElement).value = clientDir;
             await this.loadProfiles();
+            // A brand-new profile forces the in-app Nexon login to sign out, so the
+            // next login is for this account, not whoever was signed in before.
+            if (id === null) { await invoke("clear_nexon_login").catch(() => {}); }
             this.closeProfileEditor();
             this.setLauncherStatus(this.t("launcher_profile_saved", [name]), "ok");
             this.log(`${this.t("log_tag_launcher")} ${this.t("launcher_profile_saved", [name])}`, "info");
@@ -4939,9 +5219,8 @@ class App {
                     const info = d.is_official
                         ? `${d.name}${d.client_dir ? " — " + d.client_dir : ""}`
                         : `${d.name}${d.login_ip ? " — " + d.login_ip + ":" + d.login_port : ""}`;
-                    // Kanan accounts import under their own email, so match any kanan profile.
                     const alreadyImported = this.launcherProfiles.some(
-                        p => p.profile_type === d.source && (d.source === "kanan" ? !!p.email : p.name === d.name)
+                        p => (p.imported_from === d.source || p.profile_type === d.source) && p.name === d.name
                     );
                     row.innerHTML = `
                         <span style="font-size:10px;font-weight:700;padding:2px 6px;border-radius:3px;background:var(--accent-cyan);color:#000">${badge}</span>
@@ -4951,29 +5230,30 @@ class App {
                     const importBtn = row.querySelector("button")!;
                     const detected_copy = d;
                     importBtn.addEventListener("click", async () => {
-                        // Kanan entries carry accounts (profiles.dat): import those, not a blank profile.
-                        if (detected_copy.source === "kanan" && detected_copy.profiles_path) {
-                            await this.launcherImportKanan(detected_copy.profiles_path);
-                            return;
-                        }
                         try {
-                            await invoke("launcher_save_profile", {
+                            const newId = await invoke("launcher_save_profile", {
                                 id: null,
                                 name: detected_copy.name,
                                 email: "",
                                 clientDir: detected_copy.client_dir,
                                 autoLogin: false,
                                 profileType: detected_copy.source,
+                                importedFrom: detected_copy.source,
                                 loginIp: detected_copy.login_ip || null,
                                 loginPort: detected_copy.login_port || null,
                                 chatIp: detected_copy.chat_ip || null,
                                 chatPort: detected_copy.chat_port || null,
                                 isOfficial: detected_copy.is_official,
-                            });
+                            }) as string;
+                            this.activeProfileId = newId;
+                            await invoke("launcher_set_active_profile", { id: newId }).catch(() => {});
                             await this.loadProfiles();
                             importBtn.textContent = this.t("launcher_imported");
                             importBtn.disabled = true;
                             this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_imported", [detected_copy.name])}`, "info");
+                            if (detected_copy.source === "nexon_launcher" && !this.launcherSession && !this.restoreReloginDetail) {
+                                await this.launcherImportSession();
+                            }
                         } catch (e: any) {
                             importBtn.textContent = this.t("status_error");
                             this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_import_failed", [String(e)])}`, "error");
@@ -5007,6 +5287,17 @@ class App {
     }
 
     private async launcherDoLogin() {
+        const active = this.activeProfile();
+        if (active?.is_launcher_imported) {
+            if (active.imported_from === "nexon_launcher") {
+                await this.launcherImportSession();
+                return;
+            }
+            const msg = this.t("launcher_imported_no_webview", [active.imported_from || active.profile_type || "launcher"]);
+            this.setLauncherStatus(msg, "error");
+            this.log(`${this.t("log_tag_launcher")} ${msg}`, "warn");
+            return;
+        }
         // Nexon's own login page in a window (as Rua and the NXL launcher do): the direct
         // API login now always demands a CAPTCHA token (code 20048), so it is not offered.
         const btn = document.getElementById("btn-launcher-login") as HTMLButtonElement;
@@ -5028,6 +5319,7 @@ class App {
                     session: result.session,
                     expiresIn: this.sessionSecs(result.expiresIn, 28800),
                     fresh: true,
+                    source: "webview",
                 }).catch(() => {});
                 await this.loadProfiles();
             }
@@ -5054,7 +5346,7 @@ class App {
     }
 
     private async launcherImportSession() {
-        const btn = document.getElementById("btn-launcher-import-session") as HTMLButtonElement;
+        const btn = (document.getElementById("btn-launcher-import-session") || document.getElementById("btn-launcher-login")) as HTMLButtonElement | null;
         if (btn) btn.disabled = true;
         this.setLauncherStatus(this.t("launcher_importing_session"), "busy");
         try {
@@ -5071,71 +5363,84 @@ class App {
         }
     }
 
-    /** Use an imported session: keep it, and save it into the selected profile. */
+    private switchToLauncherTab() {
+        document.querySelector('.nav-item[data-tab="launcher"]')?.dispatchEvent(new Event('click'));
+    }
+
+    private async resolveDefaultClientDir(): Promise<string> {
+        const inputDir = (document.getElementById("launcher-client-dir") as HTMLInputElement | null)?.value?.trim();
+        if (inputDir) return inputDir;
+        try {
+            const detected = await invoke("detect_launcher_profiles") as Array<{ source: string; client_dir: string }>;
+            const nexonDir = detected?.find(d => d.source === "nexon_launcher" && d.client_dir)?.client_dir?.trim();
+            if (nexonDir) return nexonDir;
+        } catch {}
+        try {
+            const info = await invoke("get_mabi_version_local") as { client_dir?: string } | null;
+            if (info?.client_dir?.trim()) return info.client_dir.trim();
+        } catch {}
+        return (this.config.patcher_game_path || "").trim();
+    }
+
+    /** Use an imported session: ensure an imported profile + client_dir exist, save the session, and reload profiles. */
     private async adoptImportedSession(session: any, expiresIn?: number) {
         this.launcherSession = session;
+        let target = this.activeProfileId
+            ? this.launcherProfiles.find(p => p.id === this.activeProfileId && p.is_official !== false)
+            : null;
+        if (!target) {
+            target = this.launcherProfiles.find(p => p.imported_from === "nexon_launcher" && p.is_official !== false) ?? null;
+        }
+        if (!target) {
+            const clientDir = await this.resolveDefaultClientDir();
+            const newId = await invoke("launcher_save_profile", {
+                id: null,
+                name: "Nexon NA (Official)",
+                email: "",
+                clientDir,
+                autoLogin: false,
+                profileType: "nexon_launcher",
+                importedFrom: "nexon_launcher",
+                loginIp: "208.85.109.35",
+                loginPort: 11000,
+                chatIp: "208.85.109.37",
+                chatPort: 8002,
+                isOfficial: true,
+            }) as string;
+            this.activeProfileId = newId;
+            await invoke("launcher_set_active_profile", { id: newId }).catch(() => {});
+            const dirEl = document.getElementById("launcher-client-dir") as HTMLInputElement | null;
+            if (dirEl && clientDir) dirEl.value = clientDir;
+        } else {
+            this.activeProfileId = target.id;
+            if (!target.client_dir) {
+                const clientDir = await this.resolveDefaultClientDir();
+                if (clientDir) {
+                    await invoke("launcher_save_profile", {
+                        id: target.id,
+                        name: target.name,
+                        email: target.email || "",
+                        clientDir,
+                        autoLogin: !!target.auto_login,
+                        profileType: target.profile_type || "nexon_launcher",
+                        importedFrom: target.imported_from || "nexon_launcher",
+                        loginIp: target.login_ip || null,
+                        loginPort: target.login_port || null,
+                        chatIp: target.chat_ip || null,
+                        chatPort: target.chat_port || null,
+                        isOfficial: target.is_official !== false,
+                    }).catch(() => {});
+                    const dirEl = document.getElementById("launcher-client-dir") as HTMLInputElement | null;
+                    if (dirEl) dirEl.value = clientDir;
+                }
+            }
+        }
         if (this.activeProfileId && session?.session_token) {
             await invoke("launcher_save_profile_session", { id: this.activeProfileId, session, expiresIn: this.sessionSecs(expiresIn, 86400), fresh: true })
                 .catch((e) => this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_save_to_profile_failed", [String(e)])}`, "warn"));
             await this.loadProfiles();
         }
         this.updateLauncherUI(true);
-    }
-
-    /** Import saved accounts from Kanan's profiles.dat (asks for the Kanan master password). */
-    private async launcherImportKanan(knownPath?: string) {
-        const { importFromKanan } = await import("./kananImport");
-        try {
-            await importFromKanan({
-                t: (k, a) => this.t(k, a ?? []),
-                log: (m, l) => this.log(m, l),
-                reloadProfiles: () => this.loadProfiles(),
-            }, knownPath);
-        } catch (e) {
-            this.log(`${this.t("log_tag_launcher")} ${this.t("log_kanan_import_failed", [String(e)])}`, "error");
-        }
-    }
-
-    /** Import HyddwnLauncher's saved accounts (one profile + login each). */
-    private async launcherImportHyddwn() {
-        const { importFromHyddwn } = await import("./kananImport");
-        try {
-            await importFromHyddwn({
-                t: (k, a) => this.t(k, a ?? []),
-                log: (m, l) => this.log(m, l),
-                reloadProfiles: () => this.loadProfiles(),
-            });
-        } catch (e) {
-            this.log(`${this.t("log_tag_launcher")} ${this.t("log_kanan_import_failed", [String(e)])}`, "error");
-        }
-    }
-
-    /** Import a session from the user's installed browsers (Firefox, Chrome, Edge, Brave). */
-    private async launcherImportBrowser() {
-        const btn = document.getElementById("btn-launcher-import-browser") as HTMLButtonElement | null;
-        if (btn) btn.disabled = true;
-        this.setLauncherStatus(this.t("launcher_importing_browser"), "busy");
-        try {
-            const r = await invoke("launcher_import_browser", { profileId: this.activeProfileId || null }) as {
-                session?: any; browser?: string; v20_found: boolean; notes: string[];
-            };
-            if (r.session) {
-                await this.adoptImportedSession(r.session);
-                const msg = this.t("launcher_browser_imported", [r.browser || "?"]);
-                this.setLauncherStatus(msg, "ok");
-                this.log(`${this.t("log_tag_launcher")} ${msg}`, "info");
-                this.fetchLauncherVersion();
-            } else {
-                const msg = r.v20_found ? this.t("launcher_browser_v20") : this.t("launcher_browser_none");
-                this.setLauncherStatus(msg, "error");
-                this.log(`${this.t("log_tag_launcher")} ${msg}`, "warn");
-            }
-        } catch (e) {
-            this.setLauncherStatus(this.t("launcher_import_failed", [String(e)]), "error");
-            this.log(`${this.t("log_tag_launcher")} ${this.t("launcher_import_failed", [String(e)])}`, "error");
-        } finally {
-            if (btn) btn.disabled = false;
-        }
     }
 
     /** Backend marker on errors meaning the Nexon session expired and could not be refreshed. */
@@ -5172,14 +5477,26 @@ class App {
     /** The session could not be refreshed: offer to log in again. One log line,
      *  with Nexon's reason (`detail`) when there is one. */
     private async promptRelogin(detail?: string) {
+        const active = this.activeProfile();
         const msg = this.t("launcher_session_expired") + (detail ? ` (${detail})` : "");
         this.setLauncherStatus(this.t("launcher_session_expired"), "error");
         this.log(`${this.t("log_tag_launcher")} ${msg}`, "warn");
+        if (active?.is_launcher_imported) {
+            this.switchToLauncherTab();
+            if (active.imported_from === "nexon_launcher") {
+                const again = await ask(this.t("launcher_imported_relogin_prompt"), { title: this.t("launcher_relogin_title"), kind: "warning" });
+                if (!again) return;
+                await this.launcherImportSession();
+            } else {
+                this.log(`${this.t("log_tag_launcher")} ${this.t("launcher_imported_no_webview", [active.imported_from || active.profile_type || "launcher"])}`, "warn");
+            }
+            return;
+        }
         const again = await ask(this.t("launcher_relogin_prompt"), { title: this.t("launcher_relogin_title"), kind: "warning" });
         // Keep the session unless the user chose to log in again.
         if (!again) return;
         this.launcherDoLogout();
-        document.querySelector('.nav-item[data-tab="launcher"]')?.dispatchEvent(new Event('click'));
+        this.switchToLauncherTab();
         await this.launcherDoLogin();
     }
 
@@ -5314,6 +5631,7 @@ class App {
         const statusText = document.getElementById("launcher-status-text");
         if (statusText && !loggedIn) statusText.textContent = this.t("launcher_status_idle");
         if (statusText && loggedIn) statusText.textContent = this.t("launcher_status_ok");
+        this.syncLauncherLoginButton();
     }
 
     private setLauncherStatus(msg: string, type: "ok" | "error" | "busy" | "idle") {
@@ -5530,7 +5848,7 @@ class App {
         document.getElementById("btn-scripts-folder")?.addEventListener("click", async () => {
             try {
                 const dir = await invoke("userscripts_dir") as string;
-                await invoke("execute_terminal_command", { command: `explorer "${dir}"` });
+                await invoke("open_folder", { path: dir });
             } catch (e) { this.log(this.t("log_scripts_failed", [String(e)]), "error"); }
         });
         // A sign-in or sign-out on the website in the Browser tab updates the Mods tab.

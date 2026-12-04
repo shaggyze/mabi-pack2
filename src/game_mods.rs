@@ -14,15 +14,43 @@ use crate::encryption::Snow2Mode;
 use anyhow::{Context, Error};
 use memmap2::Mmap;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
 pub const ARCHIVE: &str = "uotiara_00001.it";
+pub const PACK_ARCHIVE: &str = "uotiara_00001.pack";
 const HEADER_SALT: &str = "@6QeTuOaDgJlZcBm#9";
 const ENTRIES_SALT: &str = "})wWb4?-sVGHNoPKpc";
 /// Extensions UOTiaraPack.bat compresses (the pack defaults plus `-f .jpg`).
 const COMPRESS_EXT: [&str; 7] = [".txt", ".xml", ".dds", ".pmg", ".set", ".raw", ".jpg"];
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstallMethods {
+    #[serde(default)]
+    pub data_folder: bool,
+    #[serde(default = "default_true")]
+    pub it_package: bool,
+    #[serde(default)]
+    pub pack_package: bool,
+    #[serde(default = "default_true")]
+    pub mod_files: bool,
+}
+
+impl Default for InstallMethods {
+    fn default() -> Self {
+        Self {
+            data_folder: false,
+            it_package: true,
+            pack_package: false,
+            mod_files: true,
+        }
+    }
+}
 
 #[derive(serde::Serialize, Debug)]
 pub struct ApplyReport {
@@ -36,21 +64,65 @@ pub struct ApplyReport {
 /// The `.it` and `.pack` files under `mods_root\web` (by file name, so MOD id
 /// order) and then `mods_root\community` (all account folders).
 pub fn installed_archives(mods_root: &Path) -> Vec<PathBuf> {
-    fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut disabled_sources: HashSet<String> = HashSet::new();
+    let mut disabled_prefixes: HashSet<String> = HashSet::new();
+
+    if let Ok(rd) = std::fs::read_dir(mods_root) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mod")) {
+                if let Ok(pkg) = crate::mod_file::ModPackage::load(&path) {
+                    if !pkg.meta.enabled {
+                        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                        if stem.starts_with("MOD") && stem.len() >= 7 {
+                            disabled_prefixes.insert(stem[..7].to_ascii_lowercase());
+                        }
+                        for f in &pkg.files {
+                            if let Some(src) = &f.source {
+                                let norm = src.replace('/', "\\").to_ascii_lowercase();
+                                disabled_sources.insert(norm);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect(
+        dir: &Path,
+        mods_root: &Path,
+        disabled_sources: &HashSet<String>,
+        disabled_prefixes: &HashSet<String>,
+        out: &mut Vec<PathBuf>,
+    ) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         let mut items: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         items.sort();
         for p in items {
             if p.is_dir() {
-                if !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) { collect(&p, out); }
+                if !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+                    collect(&p, mods_root, disabled_sources, disabled_prefixes, out);
+                }
             } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("it") || e.eq_ignore_ascii_case("pack")) {
+                let fname = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let fname_lower = fname.to_ascii_lowercase();
+                if fname_lower.starts_with("mod") && fname_lower.len() >= 7 && disabled_prefixes.contains(&fname_lower[..7]) {
+                    continue;
+                }
+                if let Ok(rel) = p.strip_prefix(mods_root) {
+                    let rel_norm = rel.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+                    if disabled_sources.contains(&rel_norm) {
+                        continue;
+                    }
+                }
                 out.push(p);
             }
         }
     }
     let mut out = Vec::new();
-    collect(&mods_root.join("web"), &mut out);
-    collect(&mods_root.join("community"), &mut out);
+    collect(&mods_root.join("web"), mods_root, &disabled_sources, &disabled_prefixes, &mut out);
+    collect(&mods_root.join("community"), mods_root, &disabled_sources, &disabled_prefixes, &mut out);
     out
 }
 
@@ -246,16 +318,47 @@ impl Merge {
     }
 
     /// Encode the merged files (in parallel) and write the archive.
-    fn write(self, inputs: &[Input], out: &Path) -> Result<usize, Error> {
-        let items = self.0.into_values().collect::<Vec<_>>().into_par_iter()
-            .map(|(src, i, name)| match &inputs[src] {
-                Input::Archive(source) => source.take(&source.entries[i], name.clone()),
-                Input::Files(paths) => std::fs::read(&paths[i]).map_err(Error::from).and_then(|data| encode(name.clone(), data)),
+    fn write(&self, inputs: &[Input], out: &Path) -> Result<usize, Error> {
+        let items = self.0.values().collect::<Vec<_>>().into_par_iter()
+            .map(|(src, i, name)| match &inputs[*src] {
+                Input::Archive(source) => source.take(&source.entries[*i], name.clone()),
+                Input::Files(paths) => std::fs::read(&paths[*i]).map_err(Error::from).and_then(|data| encode(name.clone(), data)),
             }.with_context(|| format!("pack {}", name)))
             .collect::<Result<Vec<_>, Error>>()?;
         let count = items.len();
         crate::pack::write_raw_archive(&out.to_string_lossy(), HEADER_SALT, ENTRIES_SALT, 0, items)?;
         Ok(count)
+    }
+
+    /// Decode and write all merged entries into `staging_root` for `.pack` creation.
+    fn stage_for_pack(&self, inputs: &[Input], staging_root: &Path) -> Result<usize, Error> {
+        let mut dirs = BTreeSet::new();
+        let mut targets = Vec::with_capacity(self.0.len());
+        for (src, i, name) in self.0.values() {
+            let dest = crate::common::safe_join(staging_root, name)?;
+            if let Some(parent) = dest.parent() {
+                dirs.insert(parent.to_path_buf());
+            }
+            targets.push((*src, *i, name, dest));
+        }
+        for dir in dirs {
+            std::fs::create_dir_all(&dir)?;
+        }
+        targets.into_par_iter().try_for_each(|(src, i, name, dest)| -> Result<(), Error> {
+            let bytes = match &inputs[src] {
+                Input::Archive(source) => crate::extract::extract_single_file_to_memory(
+                    &source.mmap,
+                    source.content_off,
+                    &source.entries[i],
+                    source.iv,
+                    source.mode,
+                )?,
+                Input::Files(paths) => std::fs::read(&paths[i])?,
+            };
+            std::fs::write(&dest, bytes).with_context(|| format!("stage {}", name))?;
+            Ok(())
+        })?;
+        Ok(self.0.len())
     }
 }
 /// A cheap fingerprint of the loose files: names, sizes and change times.
@@ -374,6 +477,147 @@ fn install_signature(inputs: &str, no_loose: bool, backup: &Path, dest: &Path) -
     format!("{:016x}", h.finish())
 }
 
+fn data_manifest_path(mods_root: &Path, appdata: &Path) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    appdata.to_string_lossy().replace('/', "\\").to_ascii_lowercase().hash(&mut h);
+    mods_root.join(".cache").join(format!("data_extracted_{:016x}.txt", h.finish()))
+}
+
+fn read_extracted_manifest(manifest_path: &Path) -> Vec<String> {
+    std::fs::read_to_string(manifest_path)
+        .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+fn clean_extracted_data_files(data_dir: &Path, manifest_path: &Path) {
+    let entries = read_extracted_manifest(manifest_path);
+    if entries.is_empty() {
+        let _ = std::fs::remove_file(manifest_path);
+        return;
+    }
+    for rel in entries {
+        if let Ok(path) = crate::common::safe_join(data_dir, &rel) {
+            if path.is_file() {
+                let _ = std::fs::remove_file(&path);
+            }
+            let mut cur = path.parent();
+            while let Some(dir) = cur {
+                if dir == data_dir || !dir.starts_with(data_dir) {
+                    break;
+                }
+                if std::fs::remove_dir(dir).is_err() {
+                    break;
+                }
+                cur = dir.parent();
+            }
+        }
+    }
+    let _ = std::fs::remove_file(manifest_path);
+}
+
+fn strip_data_prefix(name: &str) -> &str {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("data\\") || lower.starts_with("data/") {
+        &name[5..]
+    } else {
+        name
+    }
+}
+
+fn extract_mods_to_data_folder(
+    data_dir: &Path,
+    archives: &[PathBuf],
+    salts: &[String],
+    work: &Path,
+    manifest_path: &Path,
+) -> Result<(usize, usize, Vec<String>), Error> {
+    std::fs::create_dir_all(data_dir)?;
+    let mut owned = BTreeSet::new();
+    let mut owned_lower = HashSet::new();
+    let mut mods_ok = 0usize;
+    let mut files_written = 0usize;
+    let mut skipped = Vec::new();
+
+    for (i, archive) in archives.iter().enumerate() {
+        let mod_name = archive.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let is_pack = archive.extension().is_some_and(|e| e.eq_ignore_ascii_case("pack"));
+        let res: Result<usize, Error> = if is_pack {
+            pack_files(archive, &work.join(format!("data_pack_{}", i))).and_then(|files| {
+                let mut staged = Vec::with_capacity(files.len());
+                for (name, src) in files {
+                    let rel = strip_data_prefix(&name).to_string();
+                    let bytes = std::fs::read(&src)?;
+                    let dest = crate::common::safe_join(data_dir, &rel)?;
+                    staged.push((rel, dest, bytes));
+                }
+                for (rel, dest, bytes) in staged {
+                    let norm_rel = rel.replace(['/', '¥', '₩'], "\\");
+                    let lower_rel = norm_rel.to_ascii_lowercase();
+                    let track = owned_lower.contains(&lower_rel) || !dest.exists();
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(&dest, bytes)?;
+                    if track {
+                        owned_lower.insert(lower_rel);
+                        owned.insert(norm_rel);
+                    }
+                    files_written += 1;
+                }
+                Ok(1)
+            })
+        } else {
+            open_it(archive, salts).and_then(|source| {
+                let mut decoded = Vec::with_capacity(source.entries.len());
+                for ent in &source.entries {
+                    let rel = strip_data_prefix(&ent.name).to_string();
+                    let dest = crate::common::safe_join(data_dir, &rel)?;
+                    let bytes = crate::extract::extract_single_file_to_memory(
+                        &source.mmap,
+                        source.content_off,
+                        ent,
+                        source.iv,
+                        source.mode,
+                    )?;
+                    decoded.push((rel, dest, bytes));
+                }
+                for (rel, dest, bytes) in decoded {
+                    let norm_rel = rel.replace(['/', '¥', '₩'], "\\");
+                    let lower_rel = norm_rel.to_ascii_lowercase();
+                    let track = owned_lower.contains(&lower_rel) || !dest.exists();
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(&dest, bytes)?;
+                    if track {
+                        owned_lower.insert(lower_rel);
+                        owned.insert(norm_rel);
+                    }
+                    files_written += 1;
+                }
+                Ok(1)
+            })
+        };
+        match res {
+            Ok(_) => mods_ok += 1,
+            Err(e) => skipped.push(format!("{}: {}", mod_name, e)),
+        }
+    }
+
+    if owned.is_empty() {
+        let _ = std::fs::remove_file(manifest_path);
+    } else {
+        if let Some(parent) = manifest_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let body = owned.into_iter().collect::<Vec<_>>().join("\n");
+        std::fs::write(manifest_path, body)?;
+    }
+
+    Ok((mods_ok, files_written, skipped))
+}
+
 /// Pack the loose uotiara files into the cache ahead of time (at startup), so
 /// the first apply only copies stored entries, and report whether the game's
 /// archive still matches the loose files and mods.
@@ -382,7 +626,16 @@ pub fn prepare(game_path: &Path, mods_root: &Path) -> Result<PrepareReport, Erro
     let started = std::time::Instant::now();
     let appdata = crate::launcher::patch::GameRoots::resolve(game_path).appdata;
     let package = appdata.join("package");
-    let loose = loose_files(&appdata.join("data"));
+    let data_dir = appdata.join("data");
+    let data_manifest = data_manifest_path(mods_root, &appdata);
+    let extracted_paths: HashSet<PathBuf> = read_extracted_manifest(&data_manifest)
+        .into_iter()
+        .filter_map(|rel| crate::common::safe_join(&data_dir, &rel).ok())
+        .collect();
+    let loose: Vec<(String, PathBuf)> = loose_files(&data_dir)
+        .into_iter()
+        .filter(|(_, p)| !extracted_paths.contains(p))
+        .collect();
     let count = loose.len();
     let archives = installed_archives(mods_root);
     let dest = package.join(ARCHIVE);
@@ -421,11 +674,40 @@ pub fn prepare(game_path: &Path, mods_root: &Path) -> Result<PrepareReport, Erro
 /// (`.bak`), or the current archive when there is no `.bak` yet, so the
 /// uotiara content is never replaced by mods alone.
 pub fn apply(game_path: &Path, mods_root: &Path, salts: &[String]) -> Result<ApplyReport, Error> {
+    apply_with_methods(game_path, mods_root, salts, InstallMethods::default())
+}
+
+/// Apply installed website/community mods according to the selected `InstallMethods`.
+pub fn apply_with_methods(
+    game_path: &Path,
+    mods_root: &Path,
+    salts: &[String],
+    methods: InstallMethods,
+) -> Result<ApplyReport, Error> {
     let _guard = lock();
     let started = std::time::Instant::now();
     let appdata = crate::launcher::patch::GameRoots::resolve(game_path).appdata;
     let package = appdata.join("package");
-    anyhow::ensure!(package.is_dir(), "no package folder in {}", appdata.display());
+    let data_dir = appdata.join("data");
+    let data_manifest = data_manifest_path(mods_root, &appdata);
+
+    // Always clean previously extracted mod files from data/ first so they never
+    // become part of the loose base and are cleanly removed when toggled off.
+    clean_extracted_data_files(&data_dir, &data_manifest);
+
+    if !methods.it_package && !methods.pack_package && !methods.data_folder {
+        return Ok(ApplyReport {
+            archive: String::new(),
+            mods: 0,
+            files: 0,
+            skipped: vec![],
+        });
+    }
+
+    if methods.it_package || methods.pack_package {
+        anyhow::ensure!(package.is_dir(), "no package folder in {}", appdata.display());
+    }
+
     let dest = package.join(ARCHIVE);
     let backup = package.join(format!("{}.bak", ARCHIVE));
 
@@ -434,89 +716,156 @@ pub fn apply(game_path: &Path, mods_root: &Path, salts: &[String]) -> Result<App
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work)?;
     let result = (|| {
-        let mut merge = Merge::default();
-        let mut inputs: Vec<Input> = Vec::new();
-        let loose = loose_files(&appdata.join("data"));
         let archives = installed_archives(mods_root);
-        // Read before the build: a file that changes during it makes the next check stale.
-        let read_key = inputs_key(&loose, &archives);
-        let no_loose = loose.is_empty();
-        let sig_path = mods_root.join(".cache").join(INSTALLED_SIG);
-        // The last install recorded the archive it wrote. A different archive there
-        // now came from the uotiara installer: it is the new base, so the rebuild
-        // keeps its content and does not go back to the older .bak.
-        let installed_key = std::fs::read_to_string(&sig_path).ok().and_then(|s| s.lines().nth(1).map(String::from));
-        if no_loose && dest.is_file() && installed_key.is_some_and(|k| Some(k) != mod_key(&dest)) {
-            set_readonly(&backup, false);
-            std::fs::copy(&dest, &backup).context("keep the replaced uotiara archive as the base")?;
-        }
-        let base = if !loose.is_empty() {
-            Some(loose_archive(loose, &mods_root.join(".cache"))?)
-        } else if backup.is_file() { Some(backup.clone()) } else if dest.is_file() { Some(dest.clone()) } else { None };
-        if let Some(base) = base {
-            let source = open_it(&base, salts).with_context(|| format!("read the uotiara base {}", base.display()))?;
-            merge.add_archive(&mut inputs, source, false)?;
-        }
-        log::info!("[MODS] base read in {:?}", started.elapsed());
+        let mut targets: Vec<String> = Vec::new();
+        let mut report = ApplyReport { archive: String::new(), mods: 0, files: 0, skipped: vec![] };
 
-        // Mods that decoded on an earlier apply, unchanged since.
-        let decoded_path = mods_root.join(".cache").join("decoded.txt");
-        let decoded = read_decoded(&decoded_path);
-        let mut passed = Vec::new();
-        let mut report = ApplyReport { archive: dest.to_string_lossy().to_string(), mods: 0, files: 0, skipped: vec![] };
-        for (i, archive) in archives.into_iter().enumerate() {
-            let name = archive.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let is_pack = archive.extension().is_some_and(|e| e.eq_ignore_ascii_case("pack"));
-            let key = if is_pack { None } else { mod_key(&archive) };
-            let opened = if is_pack {
-                pack_files(&archive, &work.join(format!("pack{}", i))).and_then(|files| merge.add_files(&mut inputs, files))
-            } else {
-                open_it(&archive, salts).and_then(|source| {
-                    // Read the key again once the file is mapped: a file replaced
-                    // since the first read must be decoded.
-                    let cached = key.as_ref().is_some_and(|k| decoded.contains(k)) && mod_key(&archive) == key;
-                    merge.add_archive(&mut inputs, source, !cached)
-                })
-            };
-            match opened {
-                Ok(()) => { report.mods += 1; passed.extend(key); }
-                Err(e) => report.skipped.push(format!("{}: {}", name, e)),
+        if methods.it_package || methods.pack_package {
+            let mut merge = Merge::default();
+            let mut inputs: Vec<Input> = Vec::new();
+            let loose = loose_files(&data_dir);
+            // Read before the build: a file that changes during it makes the next check stale.
+            let read_key = inputs_key(&loose, &archives);
+            let no_loose = loose.is_empty();
+            let sig_path = mods_root.join(".cache").join(INSTALLED_SIG);
+            // The last install recorded the archive it wrote. A different archive there
+            // now came from the uotiara installer: it is the new base, so the rebuild
+            // keeps its content and does not go back to the older .bak.
+            let installed_key = std::fs::read_to_string(&sig_path).ok().and_then(|s| s.lines().nth(1).map(String::from));
+            if no_loose && dest.is_file() && installed_key.is_some_and(|k| Some(k) != mod_key(&dest)) {
+                set_readonly(&backup, false);
+                std::fs::copy(&dest, &backup).context("keep the replaced uotiara archive as the base")?;
             }
-        }
-        write_decoded(&decoded_path, passed);
-        anyhow::ensure!(!merge.0.is_empty(), "nothing to install: no uotiara files in {} and no readable mods", appdata.join("data").display());
-        log::info!("[MODS] {} mods read in {:?}", report.mods, started.elapsed());
+            let base = if !loose.is_empty() {
+                Some(loose_archive(loose, &mods_root.join(".cache"))?)
+            } else if backup.is_file() { Some(backup.clone()) } else if dest.is_file() { Some(dest.clone()) } else { None };
+            if let Some(base) = base {
+                let source = open_it(&base, salts).with_context(|| format!("read the uotiara base {}", base.display()))?;
+                merge.add_archive(&mut inputs, source, false)?;
+            }
+            log::info!("[MODS] base read in {:?}", started.elapsed());
 
-        // Write under the final name (the header offset depends on it), check
-        // the result opens, then swap it in.
-        let out_dir = work.join("out");
-        std::fs::create_dir_all(&out_dir)?;
-        let built = out_dir.join(ARCHIVE);
-        report.files = merge.write(&inputs, &built)?;
-        drop(inputs);
-        log::info!("[MODS] written in {:?}", started.elapsed());
-        let (entries, ..) = crate::common_ext::run_list_with_key_search_data(
-            &built.to_string_lossy(), Some(HEADER_SALT.to_string()), salts, None)
-            .context("the built archive does not open; the game copy was not changed")?;
-        anyhow::ensure!(entries.len() == report.files,
-            "the built archive lists {} files, expected {}; the game copy was not changed", entries.len(), report.files);
+            // Mods that decoded on an earlier apply, unchanged since.
+            let decoded_path = mods_root.join(".cache").join("decoded.txt");
+            let decoded = read_decoded(&decoded_path);
+            let mut passed = Vec::new();
+            for (i, archive) in archives.iter().enumerate() {
+                let name = archive.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let is_pack = archive.extension().is_some_and(|e| e.eq_ignore_ascii_case("pack"));
+                let key = if is_pack { None } else { mod_key(archive) };
+                let opened = if is_pack {
+                    pack_files(archive, &work.join(format!("pack{}", i))).and_then(|files| merge.add_files(&mut inputs, files))
+                } else {
+                    open_it(archive, salts).and_then(|source| {
+                        // Read the key again once the file is mapped: a file replaced
+                        // since the first read must be decoded.
+                        let cached = key.as_ref().is_some_and(|k| decoded.contains(k)) && mod_key(archive) == key;
+                        merge.add_archive(&mut inputs, source, !cached)
+                    })
+                };
+                match opened {
+                    Ok(()) => { report.mods += 1; passed.extend(key); }
+                    Err(e) => report.skipped.push(format!("{}: {}", name, e)),
+                }
+            }
+            write_decoded(&decoded_path, passed);
+            anyhow::ensure!(!merge.0.is_empty(), "nothing to install: no uotiara files in {} and no readable mods", data_dir.display());
+            log::info!("[MODS] {} mods read in {:?}", report.mods, started.elapsed());
 
-        if dest.exists() && !backup.exists() {
-            std::fs::copy(&dest, &backup).context("back up the current archive")?;
+            let out_dir = work.join("out");
+            std::fs::create_dir_all(&out_dir)?;
+
+            if methods.it_package {
+                // Write under the final name (the header offset depends on it), check
+                // the result opens, then swap it in.
+                let built = out_dir.join(ARCHIVE);
+                report.files = merge.write(&inputs, &built)?;
+                log::info!("[MODS] written in {:?}", started.elapsed());
+                let (entries, ..) = crate::common_ext::run_list_with_key_search_data(
+                    &built.to_string_lossy(), Some(HEADER_SALT.to_string()), salts, None)
+                    .context("the built archive does not open; the game copy was not changed")?;
+                anyhow::ensure!(entries.len() == report.files,
+                    "the built archive lists {} files, expected {}; the game copy was not changed", entries.len(), report.files);
+
+                if dest.exists() && !backup.exists() {
+                    std::fs::copy(&dest, &backup).context("back up the current archive")?;
+                }
+                // Same volume: rename swaps the whole file, so a failure leaves the old one.
+                let had = dest.exists();
+                let _ = std::fs::remove_file(&sig_path);
+                set_readonly(&dest, false);
+                let swapped = std::fs::rename(&built, &dest)
+                    .with_context(|| format!("replace {} (is the game running?)", dest.display()));
+                if swapped.is_ok() || had { set_readonly(&dest, true); }
+                swapped?;
+                // The startup check compares against this to find a stale game archive.
+                // Line 1: the startup check. Line 2: this archive, to spot a replacement.
+                let _ = std::fs::write(&sig_path, format!("{}\n{}",
+                    install_signature(&read_key, no_loose, &backup, &dest), mod_key(&dest).unwrap_or_default()));
+                targets.push(dest.to_string_lossy().to_string());
+                log::info!("[MODS] installed .it in {:?}", started.elapsed());
+            }
+
+            if methods.pack_package {
+                let pack_staging = work.join("pack_staging");
+                std::fs::create_dir_all(&pack_staging)?;
+                let expected_count = merge.stage_for_pack(&inputs, &pack_staging)?;
+                let pack_input = if pack_staging.join("data").is_dir() {
+                    pack_staging.join("data")
+                } else {
+                    pack_staging.clone()
+                };
+                let built_pack = out_dir.join(PACK_ARCHIVE);
+                crate::pack_v1::run_pack_v1(&pack_input.to_string_lossy(), &built_pack.to_string_lossy(), 999)?;
+                let pack_entries = crate::pack_v1::run_list_v1_data(&built_pack.to_string_lossy())
+                    .context("the built .pack archive does not open; the game copy was not changed")?;
+                anyhow::ensure!(pack_entries.len() == expected_count,
+                    "the built .pack archive lists {} files, expected {}; the game copy was not changed", pack_entries.len(), expected_count);
+
+                let pack_dest = package.join(PACK_ARCHIVE);
+                let pack_backup = package.join(format!("{}.bak", PACK_ARCHIVE));
+                if pack_dest.exists() && !pack_backup.exists() {
+                    std::fs::copy(&pack_dest, &pack_backup).context("back up the current .pack archive")?;
+                }
+                let had_pack = pack_dest.exists();
+                set_readonly(&pack_dest, false);
+                let swapped_pack = std::fs::rename(&built_pack, &pack_dest)
+                    .with_context(|| format!("replace {} (is the game running?)", pack_dest.display()));
+                if swapped_pack.is_ok() || had_pack { set_readonly(&pack_dest, true); }
+                swapped_pack?;
+                if report.files == 0 {
+                    report.files = expected_count;
+                }
+                targets.push(pack_dest.to_string_lossy().to_string());
+                log::info!("[MODS] installed .pack in {:?}", started.elapsed());
+            }
+
+            drop(inputs);
         }
-        // Same volume: rename swaps the whole file, so a failure leaves the old one.
-        let had = dest.exists();
-        let _ = std::fs::remove_file(&sig_path);
-        set_readonly(&dest, false);
-        let swapped = std::fs::rename(&built, &dest)
-            .with_context(|| format!("replace {} (is the game running?)", dest.display()));
-        if swapped.is_ok() || had { set_readonly(&dest, true); }
-        swapped?;
-        // The startup check compares against this to find a stale game archive.
-        // Line 1: the startup check. Line 2: this archive, to spot a replacement.
-        let _ = std::fs::write(&sig_path, format!("{}\n{}",
-            install_signature(&read_key, no_loose, &backup, &dest), mod_key(&dest).unwrap_or_default()));
-        log::info!("[MODS] installed in {:?}", started.elapsed());
+
+        if methods.data_folder {
+            let (data_mods, data_files, data_skipped) =
+                extract_mods_to_data_folder(&data_dir, &archives, salts, &work, &data_manifest)?;
+            if !methods.it_package && !methods.pack_package {
+                report.mods = data_mods;
+                report.files = data_files;
+                report.skipped = data_skipped;
+            } else {
+                if report.mods == 0 {
+                    report.mods = data_mods;
+                }
+                report.files += data_files;
+                for s in data_skipped {
+                    if !report.skipped.contains(&s) {
+                        report.skipped.push(s);
+                    }
+                }
+            }
+            targets.push(data_dir.to_string_lossy().to_string());
+            log::info!("[MODS] extracted {} mod files to {} in {:?}", data_files, data_dir.display(), started.elapsed());
+        }
+
+        report.archive = targets.join(", ");
         Ok(report)
     })();
     let _ = std::fs::remove_dir_all(&work);
@@ -634,6 +983,105 @@ mod tests {
         drop(built);
         set_readonly(&dest, false);
         set_readonly(&package.join(format!("{}.bak", ARCHIVE)), false);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_data_folder_extracts_and_cleans_up() {
+        let root = std::env::temp_dir().join(format!("mabi-mods-data-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let appdata = root.join("appdata");
+        let mods = root.join("mods");
+        let data_dir = appdata.join("data");
+        std::fs::create_dir_all(data_dir.join("xml")).unwrap();
+        std::fs::create_dir_all(mods.join("web")).unwrap();
+
+        let pre_existing = data_dir.join("xml").join("user_keep.xml");
+        std::fs::write(&pre_existing, b"<keep/>").unwrap();
+
+        let item = encode("data\\gfx\\mod_added.txt".into(), b"mod-bytes".to_vec()).unwrap();
+        crate::pack::write_raw_archive(
+            &mods.join("web").join("MOD0002.it").to_string_lossy(),
+            HEADER_SALT,
+            ENTRIES_SALT,
+            0,
+            vec![item],
+        )
+        .unwrap();
+
+        let salts = vec![ENTRIES_SALT.to_string()];
+        let methods_data = InstallMethods {
+            data_folder: true,
+            it_package: false,
+            pack_package: false,
+            mod_files: true,
+        };
+        let report = apply_with_methods(&appdata, &mods, &salts, methods_data).unwrap();
+        assert_eq!(report.mods, 1);
+        assert_eq!(report.files, 1);
+        let extracted = data_dir.join("gfx").join("mod_added.txt");
+        assert_eq!(std::fs::read(&extracted).unwrap(), b"mod-bytes");
+        assert_eq!(std::fs::read(&pre_existing).unwrap(), b"<keep/>");
+        assert!(!appdata.join("package").join(ARCHIVE).exists());
+
+        // Disabling data_folder cleans up extracted mod files while preserving pre-existing user files.
+        let methods_off = InstallMethods {
+            data_folder: false,
+            it_package: false,
+            pack_package: false,
+            mod_files: true,
+        };
+        let report_off = apply_with_methods(&appdata, &mods, &salts, methods_off).unwrap();
+        assert_eq!(report_off.mods, 0);
+        assert_eq!(report_off.files, 0);
+        assert!(!extracted.exists());
+        assert_eq!(std::fs::read(&pre_existing).unwrap(), b"<keep/>");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_pack_package_builds_valid_pack() {
+        let root = std::env::temp_dir().join(format!("mabi-mods-pack-pkg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let appdata = root.join("appdata");
+        let mods = root.join("mods");
+        let package = appdata.join("package");
+        std::fs::create_dir_all(appdata.join("data").join("xml")).unwrap();
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::create_dir_all(mods.join("web")).unwrap();
+
+        std::fs::write(appdata.join("data").join("xml").join("base.xml"), b"<base/>").unwrap();
+        let item = encode("data\\gfx\\mod_item.txt".into(), b"hello-pack".to_vec()).unwrap();
+        crate::pack::write_raw_archive(
+            &mods.join("web").join("MOD0003.it").to_string_lossy(),
+            HEADER_SALT,
+            ENTRIES_SALT,
+            0,
+            vec![item],
+        )
+        .unwrap();
+
+        let salts = vec![ENTRIES_SALT.to_string()];
+        let methods = InstallMethods {
+            data_folder: false,
+            it_package: false,
+            pack_package: true,
+            mod_files: true,
+        };
+        let report = apply_with_methods(&appdata, &mods, &salts, methods).unwrap();
+        assert_eq!(report.mods, 1);
+        assert_eq!(report.files, 2);
+        let pack_out = package.join(PACK_ARCHIVE);
+        assert!(pack_out.is_file());
+        assert!(!package.join(ARCHIVE).exists());
+
+        let entries = crate::pack_v1::run_list_v1_data(&pack_out.to_string_lossy()).unwrap();
+        let names: Vec<String> = entries.into_iter().map(|e| e.name.to_ascii_lowercase()).collect();
+        assert!(names.iter().any(|n| n.ends_with("base.xml")), "missing base.xml in {:?}", names);
+        assert!(names.iter().any(|n| n.ends_with("mod_item.txt")), "missing mod_item.txt in {:?}", names);
+
+        set_readonly(&pack_out, false);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

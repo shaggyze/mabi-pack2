@@ -422,6 +422,7 @@ pub struct NeedItem {
 pub struct PatchResult {
     pub manifest_hash: String,
     pub buildtime: f64,
+    pub managed_version: Option<i64>,
     pub need: Vec<NeedItem>,
     pub patched: usize,
     pub errors: Vec<String>,
@@ -530,6 +531,14 @@ pub fn run_patcher(
         if opts.only.is_none() {
             write_hash(roots, &hash);
             result.up_to_date = true;
+            if !opts.scan_only {
+                result.managed_version = sync_version_after_patch(
+                    roots,
+                    manifest.buildtime,
+                    opts.manifest_hash.is_none(),
+                    &log,
+                );
+            }
         }
         log("Already up to date.".into());
         return Ok(result);
@@ -612,6 +621,12 @@ pub fn run_patcher(
         if opts.only.is_none() {
             write_hash(roots, &hash);
             result.up_to_date = true;
+            result.managed_version = sync_version_after_patch(
+                roots,
+                manifest.buildtime,
+                opts.manifest_hash.is_none(),
+                &log,
+            );
         }
         log(format!("Patch complete: {} files.", result.patched));
     } else {
@@ -864,6 +879,238 @@ fn write_hash(roots: &GameRoots, hash: &str) {
     if let Err(e) = std::fs::write(roots.hash_file(), hash) {
         log::warn!("could not write manifest hash: {}", e);
     }
+}
+
+// ── Version number lookup & version.dat sync ─────────────────────────────────
+
+pub const SHAGGY_VERSION_API: &str = "https://shaggyze.website/api/mabi-version";
+pub const SHAGGY_VERSION_TXT: &str = "https://shaggyze.website/MABIVERSION.txt";
+pub const PROFESSOR_VERSION_API: &str = "http://theproffessorslaboratory.net/api.php";
+
+/// Parse a managed version number from plain text (`"517"` / `"-516"`) or JSON
+/// (`{"version": 517}` / `{"managed_version": "518"}`). Zero or errors yield `None`.
+pub fn parse_version_response(text: &str) -> Option<i64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+        for key in ["version", "managed_version"] {
+            if let Some(v) = val.get(key) {
+                if let Some(n) = v.as_i64() {
+                    return (n != 0).then_some(n.abs());
+                }
+                if let Some(s) = v.as_str() {
+                    if let Ok(n) = s.trim().parse::<i64>() {
+                        return (n != 0).then_some(n.abs());
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    trimmed
+        .parse::<i64>()
+        .ok()
+        .and_then(|n| (n != 0).then_some(n.abs()))
+}
+
+pub fn fetch_shaggy_api_version(buildtime: i64) -> Option<i64> {
+    let url = format!("{}?buildtime={}", SHAGGY_VERSION_API, buildtime);
+    let text = CDN
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .text()
+        .ok()?;
+    parse_version_response(&text)
+}
+
+pub fn fetch_shaggy_temp_version() -> Option<i64> {
+    let text = CDN
+        .get(SHAGGY_VERSION_TXT)
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .text()
+        .ok()?;
+    parse_version_response(&text)
+}
+
+pub fn fetch_professor_version_signed(buildtime: i64) -> Option<i64> {
+    if buildtime <= 0 {
+        return None;
+    }
+    let body = format!("Action=CV&buildtime={}", buildtime);
+    let text = CDN
+        .post(PROFESSOR_VERSION_API)
+        .timeout(std::time::Duration::from_secs(10))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .text()
+        .ok()?;
+    // Positive = exact match; negative = newer than theproffessorslaboratory's table.
+    text.trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|&n| n != 0)
+}
+
+/// Resolve the managed game version without ever downgrading a newer `version.dat`.
+pub fn resolve_managed_version_from(
+    api_ver: Option<i64>,
+    prof_signed: Option<i64>,
+    temp_latest: impl FnOnce() -> Option<i64>,
+    fallback_local: Option<i64>,
+    allow_latest_file: bool,
+) -> Option<i64> {
+    if let Some(v) = api_ver.filter(|&v| v > 0) {
+        return Some(v);
+    }
+    let local = fallback_local.filter(|&v| (1..1_000_000).contains(&v));
+    if allow_latest_file {
+        let shaggy = temp_latest().filter(|&s| s > 0);
+        let prof = prof_signed.map(i64::abs).filter(|&p| p > 0);
+        [shaggy, prof, local].into_iter().flatten().max()
+    } else {
+        let prof_exact = prof_signed.filter(|&p| p > 0);
+        let prof_guess = prof_signed.map(i64::abs).filter(|&g| g > 0);
+        if let Some(p) = prof_exact {
+            return Some(local.map_or(p, |l| l.max(p)));
+        }
+        [local, prof_guess]
+            .into_iter()
+            .flatten()
+            .max()
+            .or_else(|| temp_latest().filter(|&s| s > 0))
+    }
+}
+
+pub fn lookup_managed_version(
+    buildtime: i64,
+    fallback_local: Option<i64>,
+    allow_latest_file: bool,
+) -> Option<i64> {
+    resolve_managed_version_from(
+        fetch_shaggy_api_version(buildtime),
+        fetch_professor_version_signed(buildtime),
+        fetch_shaggy_temp_version,
+        fallback_local,
+        allow_latest_file,
+    )
+}
+
+/// Reads a `version.dat` file (4-byte little-endian `u32`); `None` when missing or 0.
+pub fn read_version_dat_file(path: &Path) -> Option<i64> {
+    let b = std::fs::read(path).ok()?;
+    let v = u32::from_le_bytes(b.get(..4)?.try_into().ok()?);
+    (v > 0).then_some(v as i64)
+}
+
+/// Reads `appdata/version.dat` under `roots`.
+pub fn read_version_dat(roots: &GameRoots) -> Option<i64> {
+    read_version_dat_file(&roots.appdata.join("version.dat"))
+}
+
+/// Crash-safely writes a 4-byte little-endian `version.dat`, clearing any read-only attribute.
+pub fn write_version_dat_file(path: &Path, version: i64) -> Result<()> {
+    let v = u32::try_from(version)
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| anyhow!("invalid version {}", version))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut perm = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        let _ = std::fs::set_permissions(path, perm);
+    }
+    let tmp = path.with_file_name(format!(
+        "{}.tmp",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("version.dat")
+    ));
+    let bytes = v.to_le_bytes();
+    let res = (|| -> Result<()> {
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
+        if std::fs::rename(&tmp, path).is_err() {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
+            if std::fs::rename(&tmp, path).is_err() {
+                let mut f = std::fs::File::create(path)?;
+                f.write_all(&bytes)?;
+                f.sync_all()?;
+            }
+        }
+        Ok(())
+    })();
+    if tmp.exists() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Writes `version.dat` inside `appdata/` and updates any existing copy in
+/// `patchdata/` or `install_root/` so older tools never see a stale version.
+pub fn write_version_dat(roots: &GameRoots, version: i64) -> Vec<PathBuf> {
+    let mut targets = vec![roots.appdata.join("version.dat")];
+    let patchdata_dat = roots.patchdata.join("version.dat");
+    if patchdata_dat != targets[0] && patchdata_dat.exists() {
+        targets.push(patchdata_dat);
+    }
+    let root_dat = roots.install_root.join("version.dat");
+    if root_dat != targets[0] && root_dat.exists() && !targets.contains(&root_dat) {
+        targets.push(root_dat);
+    }
+    let mut written = Vec::new();
+    for path in targets {
+        match write_version_dat_file(&path, version) {
+            Ok(()) => {
+                log::info!("[Patcher] Wrote version {} to {}", version, path.display());
+                written.push(path);
+            }
+            Err(e) => {
+                log::warn!("[Patcher] Could not write {}: {}", path.display(), e);
+            }
+        }
+    }
+    written
+}
+
+fn sync_version_after_patch(
+    roots: &GameRoots,
+    buildtime: f64,
+    allow_latest_file: bool,
+    log_msg: &dyn Fn(String),
+) -> Option<i64> {
+    let version = lookup_managed_version(
+        buildtime.round() as i64,
+        read_version_dat(roots),
+        allow_latest_file,
+    )?;
+    if version > 0 {
+        let written = write_version_dat(roots, version);
+        if !written.is_empty() {
+            log_msg(format!("Updated version.dat to v{}", version));
+        }
+    }
+    Some(version)
 }
 
 pub fn zlib_decompress(data: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -1157,5 +1404,82 @@ mod tests {
             assert_eq!(r.patchdata, tmp.join("patchdata"));
         }
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn parse_version_response_handles_plain_and_json() {
+        assert_eq!(parse_version_response("517\n"), Some(517));
+        assert_eq!(parse_version_response("-517"), Some(517));
+        assert_eq!(parse_version_response(r#"{"version": 517}"#), Some(517));
+        assert_eq!(parse_version_response(r#"{"managed_version": "518"}"#), Some(518));
+        assert_eq!(parse_version_response("ERROR"), None);
+        assert_eq!(parse_version_response("0"), None);
+        assert_eq!(parse_version_response(r#"{"version": 0}"#), None);
+    }
+
+    #[test]
+    fn resolve_managed_version_respects_priority_and_never_downgrades_local() {
+        // Own API wins immediately without needing the temp file.
+        assert_eq!(
+            resolve_managed_version_from(Some(518), Some(-515), || Some(517), Some(515), true),
+            Some(518)
+        );
+        // Older local install with exact positive professor match is NOT clobbered by MABIVERSION.txt.
+        assert_eq!(
+            resolve_managed_version_from(None, Some(515), || Some(517), Some(514), false),
+            Some(515)
+        );
+        // Logged-out startup does not downgrade an already-updated version.dat when professor lags.
+        assert_eq!(
+            resolve_managed_version_from(None, Some(516), || Some(517), Some(517), false),
+            Some(517)
+        );
+        // Latest build with stale negative professor guess uses MABIVERSION.txt.
+        assert_eq!(
+            resolve_managed_version_from(None, Some(-515), || Some(517), None, true),
+            Some(517)
+        );
+        // Latest build never downgrades version.dat if MABIVERSION.txt is unreachable and professor lags.
+        assert_eq!(
+            resolve_managed_version_from(None, Some(516), || None, Some(517), true),
+            Some(517)
+        );
+        // Older/non-latest local install: keep local version.dat when professor fails,
+        // and lift stale local version.dat (e.g. 484) up to professor's lower bound when negative.
+        assert_eq!(
+            resolve_managed_version_from(None, None, || Some(517), Some(514), false),
+            Some(514)
+        );
+        assert_eq!(
+            resolve_managed_version_from(None, Some(-515), || Some(517), Some(484), false),
+            Some(515)
+        );
+        assert_eq!(
+            resolve_managed_version_from(None, Some(-515), || Some(517), Some(517), false),
+            Some(517)
+        );
+    }
+
+    #[test]
+    fn write_version_dat_clears_readonly_and_syncs_patchdata_copy() {
+        let tmp = std::env::temp_dir().join(format!("mabi_verdat_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("appdata")).unwrap();
+        std::fs::create_dir_all(tmp.join("patchdata")).unwrap();
+        let app_dat = tmp.join("appdata").join("version.dat");
+        let patch_dat = tmp.join("patchdata").join("version.dat");
+        std::fs::write(&app_dat, 484u32.to_le_bytes()).unwrap();
+        let mut perm = std::fs::metadata(&app_dat).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&app_dat, perm).unwrap();
+        std::fs::write(&patch_dat, 508u32.to_le_bytes()).unwrap();
+
+        let roots = GameRoots::resolve(&tmp);
+        let written = write_version_dat(&roots, 517);
+        assert_eq!(written.len(), 2);
+        assert_eq!(read_version_dat(&roots), Some(517));
+        assert_eq!(read_version_dat_file(&patch_dat), Some(517));
+        assert!(!tmp.join("appdata").join("version.dat.tmp").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -101,11 +101,12 @@ fn parse_meta(code: &str) -> (Vec<(String, String)>, String) {
     let mut inside = false;
     for line in code.lines() {
         let t = line.trim();
-        if t.starts_with("//") && t.contains("==UserScript==") { inside = true; block.push_str(line); block.push('\n'); continue; }
+        let t_lower = t.to_ascii_lowercase();
+        if t.starts_with("//") && t_lower.contains("==userscript==") { inside = true; block.push_str(line); block.push('\n'); continue; }
         if !inside { continue; }
         block.push_str(line);
         block.push('\n');
-        if t.starts_with("//") && t.contains("==/UserScript==") { break; }
+        if t.starts_with("//") && t_lower.contains("==/userscript==") { break; }
         let Some(rest) = t.strip_prefix("//") else { continue };
         let rest = rest.trim_start();
         let Some(rest) = rest.strip_prefix('@') else { continue };
@@ -412,7 +413,7 @@ fn script_source(s: &Script, d: &Path, doc: &str) -> Result<String, String> {
     let inner = if s.sandboxed() {
         format!("with(__mpSandbox){{(function(){{\n{}\n}}).call(__mpSandbox);}}", body)
     } else {
-        format!("(function(){{\n{}\n}}).call(window);", body)
+        format!("(function(console){{\n{}\n}}).call(window,(__mpSandbox&&__mpSandbox.console)||console);", body)
     };
     Ok(format!(
         "if(window.__mpUSDoc==={doc}&&window.__mpUS){{window.__mpUS.run({payload},function({params}){{{inner}\n}});}}\n//# sourceURL=userscript:{name}",
@@ -542,11 +543,14 @@ async fn gm(webview: Webview, token: String, script: String, op: String, args: s
             crate::site::open_tab(webview.app_handle(), url, !background).map(serde_json::Value::String)
         }
         "error" => {
-            set_error(&label, &script, &meta.name, &arg("text").chars().take(1000).collect::<String>());
+            let err_msg = arg("text").chars().take(1000).collect::<String>();
+            log::error!("[Userscript:{}] {}", script, err_msg);
+            set_error(&label, &script, &meta.name, &err_msg);
             Ok(serde_json::Value::Null)
         }
         "log" => {
-            log::info!("[Userscripts] {}: {}", script, arg("text").chars().take(2000).collect::<String>());
+            let log_msg = arg("text").chars().take(2000).collect::<String>();
+            log::info!("[Userscript:{}] {}", script, log_msg);
             Ok(serde_json::Value::Null)
         }
         _ => Err(format!("unknown operation {}", op)),
@@ -747,15 +751,78 @@ fn safe_name(n: &str) -> bool {
     !n.is_empty() && !n.contains(['/', '\\', ':']) && n != "." && n != ".." && !n.starts_with('.')
 }
 
+fn decode_text(bytes: &[u8]) -> String {
+    if bytes.starts_with(b"\xef\xbb\xbf") {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe {
+        let u16s: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff {
+        let u16s: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 fn import(path: &Path) -> Result<usize, String> {
     let d = dir();
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     if !bytes.starts_with(b"PK") {
-        // A single script.
+        let text = decode_text(&bytes);
+        // 1. Try Tampermonkey JSON export/backup
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+            let scripts_arr = json.get("scripts").and_then(|s| s.as_array())
+                .or_else(|| json.as_array());
+            if let Some(arr) = scripts_arr {
+                let mut imported = 0;
+                for item in arr {
+                    let source = item.get("source").or_else(|| item.get("code")).and_then(|s| s.as_str());
+                    let Some(source) = source else { continue };
+                    let (meta, _) = parse_meta(source);
+                    let title = meta.iter().find(|(k, _)| k == "name").map(|(_, v)| v.clone())
+                        .or_else(|| item.get("name").and_then(|n| n.as_str()).map(String::from))
+                        .unwrap_or_else(|| format!("script_{}", imported + 1));
+                    let id: String = title.chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c }).collect();
+                    if !safe_name(&id) { continue; }
+                    let _ = std::fs::write(d.join(format!("{}.user.js", id)), source);
+                    if let Some(opts) = item.get("options") {
+                        let _ = std::fs::write(d.join(format!("{}.options.json", id)), opts.to_string());
+                    }
+                    if let Some(storage) = item.get("storage") {
+                        let _ = std::fs::write(d.join(format!("{}.storage.json", id)), storage.to_string());
+                    }
+                    if let Some(requires) = item.get("requires").and_then(|r| r.as_array()) {
+                        for req in requires {
+                            if let (Some(url), Some(content)) = (req.get("url").and_then(|u| u.as_str()), req.get("content").and_then(|c| c.as_str())) {
+                                use sha1::Digest;
+                                let hash = format!("{:x}", sha1::Sha1::digest(strip_fragment(url).as_bytes()));
+                                let file = format!("{}.user.js-dl{}-requires", id, &hash[..12]);
+                                let _ = std::fs::write(d.join(&file), content.as_bytes());
+                                let _ = std::fs::write(d.join(format!("{}.requires.json", file)), serde_json::json!({ "url": url, "mimetype": "application/javascript", "ts": 0 }).to_string());
+                            }
+                        }
+                    }
+                    imported += 1;
+                }
+                if imported > 0 {
+                    invalidate();
+                    log::info!("[Userscripts] Imported {} script(s) from JSON backup {}", imported, path.display());
+                    return Ok(imported);
+                }
+            }
+        }
+        // 2. Single script
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let text = String::from_utf8(bytes).map_err(|_| "not a userscript or Tampermonkey backup".to_string())?;
-        if !text.contains("==UserScript==") { return Err("not a userscript or Tampermonkey backup".into()); }
+        let has_meta = text.to_ascii_lowercase().contains("==userscript==");
+        let text = if !has_meta {
+            let title = name.trim_end_matches(".js").trim_end_matches(".user");
+            format!("// ==UserScript==\n// @name {}\n// @match *://*/*\n// @grant none\n// ==/UserScript==\n\n{}", title, text)
+        } else {
+            text
+        };
         let (meta, _) = parse_meta(&text);
         let title = meta.iter().find(|(k, _)| k == "name").map(|(_, v)| v.clone()).unwrap_or_else(|| name.trim_end_matches(".js").trim_end_matches(".user").to_string());
         let id: String = title.chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c }).collect();
@@ -764,18 +831,19 @@ fn import(path: &Path) -> Result<usize, String> {
         invalidate();
         return Ok(1);
     }
+    // 3. Zip archive (handles files nested inside subdirectories too)
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| format!("not a Tampermonkey backup: {}", e))?;
     let mut scripts = 0;
     for i in 0..zip.len() {
         let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
         if f.is_dir() { continue; }
-        let name = f.name().to_string();
-        // Tampermonkey backups are flat; anything with a folder or odd name is skipped.
-        if !safe_name(&name) { continue; }
+        let raw_name = f.name().to_string();
+        let file_name = Path::new(&raw_name).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if !safe_name(&file_name) { continue; }
         let mut out = Vec::new();
         std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, MAX_BODY), &mut out).map_err(|e| e.to_string())?;
-        std::fs::write(d.join(&name), out).map_err(|e| e.to_string())?;
-        if name.ends_with(".user.js") { scripts += 1; }
+        std::fs::write(d.join(&file_name), out).map_err(|e| e.to_string())?;
+        if file_name.ends_with(".user.js") { scripts += 1; }
     }
     invalidate();
     log::info!("[Userscripts] Imported {} script(s) from {}", scripts, path.display());

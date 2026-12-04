@@ -10,8 +10,11 @@ export function setupCommunityMods(t:Translate,log:(message:string,level:'info'|
     // Resolves after the first sync, so startup can wait for its mod downloads.
     if(!isTauri())return Promise.resolve();
     const parent=document.querySelector('#mods .mods-panel');if(!parent)return Promise.resolve();
-    const section=document.createElement('section');section.className='card community-card';
-    const heading=document.createElement('h3');heading.textContent=t('community_title');
+    const section=document.createElement('details');section.className='card community-card';
+    const summary=document.createElement('summary');summary.className='card-header';summary.style.cursor='pointer';
+    const heading=document.createElement('span');heading.textContent=t('community_title');
+    heading.style.fontWeight='bold';
+    summary.append(heading);
     const help=document.createElement('p');help.textContent=t('community_help');
     const link=document.createElement('a');link.href='https://shaggyze.website/mabipatcher/upload';link.textContent=t('community_website');link.className='community-link';
     // The main window has no tabs: open the page in the app's Browser tab.
@@ -24,7 +27,7 @@ export function setupCommunityMods(t:Translate,log:(message:string,level:'info'|
     reveal.onclick=()=>{const show=input.type==='password';input.type=show?'text':'password';reveal.textContent=t(show?'community_hide':'community_show');reveal.setAttribute('aria-pressed',String(show));};
     const keyRow=document.createElement('div');keyRow.style.cssText='display:flex;gap:6px;align-items:center';input.style.flex='1';keyRow.append(input,reveal);label.append(keyRow);
     const status=document.createElement('p');status.className='community-status';status.setAttribute('role','status');
-    const setStatus=(text:string,state:'ok'|'error'|'idle')=>{status.textContent=text;status.dataset.state=state;};
+    const setStatus=(text:string,state:'ok'|'error'|'idle')=>{status.textContent=text;status.dataset.state=state;heading.textContent=text?`${t('community_title')} · ${text}`:t('community_title');};
     let connected='',lastError='',lastErrors='',lastOk='';let lastSubs:string|null=null;
     const list=document.createElement('div');let busy=false;
     const controls:HTMLButtonElement[]=[];
@@ -74,7 +77,7 @@ export function setupCommunityMods(t:Translate,log:(message:string,level:'info'|
             const detail=document.createElement('p');detail.textContent=[mod.version,mod.private?t('community_private'):t('community_public'),mod.format.toUpperCase()].filter(Boolean).join(' · ');
             row.append(name,detail);
             const subscribed=!!result.subscriptions[mod.id];
-            if(['it','pack'].includes(mod.format))row.append(button(t(subscribed?'community_stop':'community_install'),()=>invoke<Result>('community_mod_sync',subscribed?{unsubscribe:mod.id}:{subscribe:mod.id})));
+            if(['it','pack','zip','mod'].includes(mod.format))row.append(button(t(subscribed?'community_stop':'community_install'),()=>invoke<Result>('community_mod_sync',subscribed?{unsubscribe:mod.id}:{subscribe:mod.id})));
             else{const note=document.createElement('small');note.textContent=t('community_manual');row.append(note);}
             list.append(row);
         }
@@ -82,7 +85,7 @@ export function setupCommunityMods(t:Translate,log:(message:string,level:'info'|
     }
     // Buttons share one row; a flex column card would stretch each to full width.
     const actions=document.createElement('div');actions.className='form-actions';actions.append(connect,refresh,disconnect);
-    section.append(heading,help,link,label,actions,status,list);parent.append(section);
+    section.append(summary,help,link,label,actions,status,list);parent.append(section);
     const first=run(sync);
     // Only explicit subscriptions update; the native backend serializes all
     // connection and sync operations and validates every downloaded package.

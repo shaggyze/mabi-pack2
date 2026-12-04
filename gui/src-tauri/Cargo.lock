@@ -2623,7 +2623,7 @@ checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 
 [[package]]
 name = "mabi-pack2-core"
-version = "2.0.13"
+version = "2.0.14"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -2661,15 +2661,17 @@ dependencies = [
  "winapi",
  "winreg 0.52.0",
  "zerocopy 0.7.35",
+ "zip",
 ]
 
 [[package]]
 name = "mabi-patcher"
-version = "2.0.13"
+version = "2.0.14"
 dependencies = [
  "aes-gcm",
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "clap",
  "directories",
  "drag",

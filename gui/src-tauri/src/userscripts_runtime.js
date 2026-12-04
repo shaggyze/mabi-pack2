@@ -361,7 +361,32 @@
       set: function () { return Promise.reject(new Error("GM.cookie is not supported")); },
       delete: function () { return Promise.reject(new Error("GM.cookie is not supported")); }
     };
-    var log = function () { console.log.apply(console, ["[" + name + "]"].concat([].slice.call(arguments))); };
+    var log = function () {
+      var args = [].slice.call(arguments);
+      console.log.apply(console, ["[" + name + "]"].concat(args));
+      var text = args.map(function (a) {
+        if (typeof a === "object" && a !== null) {
+          try { return JSON.stringify(a); } catch (_) { return String(a); }
+        }
+        return String(a);
+      }).join(" ");
+      call(id, "log", { text: text }).catch(function () {});
+    };
+
+    var scriptConsole = Object.create(console);
+    ["log", "info", "warn", "error", "debug"].forEach(function (level) {
+      scriptConsole[level] = function () {
+        var args = [].slice.call(arguments);
+        console[level].apply(console, ["[" + name + "]"].concat(args));
+        var text = args.map(function (a) {
+          if (typeof a === "object" && a !== null) {
+            try { return JSON.stringify(a); } catch (_) { return String(a); }
+          }
+          return String(a);
+        }).join(" ");
+        call(id, "log", { text: "[" + level.toUpperCase() + "] " + text }).catch(function () {});
+      };
+    });
 
     var info = p.info || {};
     function GM_xmlhttpRequest(d) { return xhr(id, d).control; }
@@ -396,7 +421,8 @@
       GM_addStyle: addStyle, GM_addElement: addElement, GM_getResourceText: getResourceText, GM_getResourceURL: getResourceURL,
       GM_registerMenuCommand: registerMenuCommand, GM_unregisterMenuCommand: unregisterMenuCommand,
       GM_openInTab: openInTab, GM_setClipboard: setClipboard, GM_notification: notification,
-      GM_xmlhttpRequest: GM_xmlhttpRequest, GM_download: download, GM_log: log, GM_cookie: cookie
+      GM_xmlhttpRequest: GM_xmlhttpRequest, GM_download: download, GM_log: log, GM_cookie: cookie,
+      console: scriptConsole
     };
   }
 

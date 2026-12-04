@@ -6,11 +6,12 @@
 /// - feature flag toggles (features.xml.compiled round-trip)
 /// - pack/extract settings
 /// - API exposure metadata
+/// - runtime memory patches applied at client launch (Auryn-style AOB)
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModMeta {
     pub name: String,
     pub version: Option<String>,
@@ -19,8 +20,26 @@ pub struct ModMeta {
     /// Target game region: "NA" | "TW" | "JP" | "KR"
     pub game: Option<String>,
     pub min_game_version: Option<u32>,
+    #[serde(default = "default_patch_enabled")]
+    pub enabled: bool,
     pub tags: Option<Vec<String>>,
     pub homepage: Option<String>,
+}
+
+impl Default for ModMeta {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            version: None,
+            author: None,
+            description: None,
+            game: None,
+            min_game_version: None,
+            enabled: true,
+            tags: None,
+            homepage: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -57,6 +76,11 @@ pub struct ModFile {
     pub source: Option<String>,
     #[serde(default)]
     pub action: FileAction,
+    /// Whether this file op is applied (default: true). Toggled from the GUI.
+    /// Declared before `patches` so TOML serialization keeps scalars ahead of
+    /// the array-of-tables (avoids a "value after table" serialize error).
+    #[serde(default = "default_patch_enabled")]
+    pub enabled: bool,
     /// Binary patch: list of (offset_hex, original_hex, patched_hex)
     pub patches: Option<Vec<BytePatch>>,
 }
@@ -74,6 +98,45 @@ pub struct FeatureSettings {
     pub disable: Option<Vec<String>>,
 }
 
+/// Runtime memory patch (Auryn-style AOB), applied to a live process at
+/// client launch by the launch-patch engine. Mirrors the `patches.json`
+/// schema so `.mod` files can carry client
+/// patches directly instead of a separate JSON. Consumed by `aob_patch`
+/// (drafts/auryn-launchpatch/aob_patch.rs) once that lands in-crate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryPatch {
+    /// Human-readable patch name, e.g. "uncap_production".
+    pub name: String,
+    /// Module to scan/patch; defaults to the game client.
+    #[serde(default = "default_patch_target")]
+    pub target: String,
+    /// AOB signature: space-separated hex bytes; `?` or `??` = wildcard.
+    pub pattern: String,
+    /// Replacement bytes: space-separated hex; a `?` leaves that byte unchanged.
+    pub patch: String,
+    /// Bytes past the match start where the patch is written (default 0).
+    #[serde(default)]
+    pub offset: usize,
+    /// Apply only to the Nth match (1-based). Omit = every match.
+    pub n: Option<usize>,
+    /// Whether this specific patch is enabled (default: true).
+    #[serde(default = "default_patch_enabled")]
+    pub enabled: bool,
+    /// Category for UI grouping (e.g. "Fixes", "Information", "Camera")
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Description of what the patch does
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+fn default_patch_enabled() -> bool {
+    true
+}
+
+fn default_patch_target() -> String {
+    "Client.exe".to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ApiSettings {
@@ -83,6 +146,44 @@ pub struct ApiSettings {
     pub endpoint: Option<String>,
     /// Allow WebUI users to install this mod remotely
     pub allow_remote: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InstallSettings {
+    /// Target subfolder under patcher root for this mod file (default: "mods").
+    pub target_folder: Option<String>,
+    /// Files or binaries to install into the patcher's working directory (exe root).
+    #[serde(default)]
+    pub working_dir_files: Vec<String>,
+    /// Event hooks to configure automatically in the patcher's config.json.
+    #[serde(default)]
+    pub hooks: Option<InstallHooks>,
+    /// General patcher settings to configure.
+    #[serde(default)]
+    pub settings: Option<InstallConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InstallHooks {
+    pub before_launch: Option<String>,
+    pub after_launch: Option<String>,
+    pub before_patch: Option<String>,
+    pub after_patch: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InstallConfig {
+    pub mod_files: Option<bool>,
+    pub auto_launch: Option<bool>,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InstallReport {
+    pub target_folder: String,
+    pub working_dir_files_installed: Vec<String>,
+    pub hooks_configured: std::collections::BTreeMap<String, String>,
+    pub settings_updated: std::collections::BTreeMap<String, bool>,
 }
 
 /// Top-level `.mod` file structure.
@@ -95,7 +196,12 @@ pub struct ModPackage {
     pub files: Vec<ModFile>,
     #[serde(default)]
     pub features: FeatureSettings,
+    /// Runtime AOB memory patches applied at client launch (optional).
+    #[serde(default)]
+    pub memory_patches: Vec<MemoryPatch>,
     pub api: Option<ApiSettings>,
+    /// Installation directives for mabi-patcher working directory, /mods folder, and settings.
+    pub install: Option<InstallSettings>,
 }
 
 impl ModPackage {
@@ -127,6 +233,26 @@ impl ModPackage {
                 bail!("[[files]] entry '{}' with action replace/patch must have source or patches", f.archive_path);
             }
         }
+        for mp in &self.memory_patches {
+            if mp.name.is_empty() {
+                bail!("Each [[memory_patches]] entry must have a name");
+            }
+            if mp.pattern.trim().is_empty() {
+                bail!("[[memory_patches]] '{}' must have a non-empty pattern", mp.name);
+            }
+            if mp.patch.trim().is_empty() {
+                bail!("[[memory_patches]] '{}' must have a non-empty patch", mp.name);
+            }
+            // Each token must be a 1-byte hex value or a wildcard.
+            for (field, val) in [("pattern", &mp.pattern), ("patch", &mp.patch)] {
+                for tok in val.split_whitespace() {
+                    let ok = tok == "?" || tok == "??" || (tok.len() == 2 && u8::from_str_radix(tok, 16).is_ok());
+                    if !ok {
+                        bail!("[[memory_patches]] '{}' {} has invalid token '{}' (want hex byte or ?)", mp.name, field, tok);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -142,6 +268,99 @@ impl ModPackage {
     /// Count total file operations defined in this mod.
     pub fn file_count(&self) -> usize {
         self.files.len()
+    }
+
+    /// Count runtime memory patches defined in this mod.
+    pub fn memory_patch_count(&self) -> usize {
+        self.memory_patches.len()
+    }
+
+    /// True if this mod contains runtime memory patches and no archive file replacements.
+    pub fn is_runtime_only(&self) -> bool {
+        self.files.is_empty() && !self.memory_patches.is_empty()
+    }
+
+    /// Returns "runtime", "archive", or "hybrid".
+    pub fn mod_type(&self) -> &'static str {
+        if self.files.is_empty() && !self.memory_patches.is_empty() {
+            "runtime"
+        } else if !self.files.is_empty() && self.memory_patches.is_empty() {
+            "archive"
+        } else if !self.files.is_empty() && !self.memory_patches.is_empty() {
+            "hybrid"
+        } else {
+            "empty"
+        }
+    }
+
+    /// Process and apply installation directives from the `.mod` file:
+    /// - Copies binaries/working_dir_files to the patcher's working directory.
+    /// - Updates event hooks in `config.json` (e.g. before_launch = "Auryn.exe").
+    /// - Returns an InstallReport detailing what was applied.
+    pub fn apply_install_directives(&self, source_dir: &Path, patcher_root: &Path) -> Result<InstallReport> {
+        let mut report = InstallReport::default();
+        let Some(install) = &self.install else {
+            return Ok(report);
+        };
+
+        report.target_folder = install.target_folder.clone().unwrap_or_else(|| "mods".to_string());
+
+        // 1. Copy files to patcher working directory
+        for filename in &install.working_dir_files {
+            let src = source_dir.join(filename);
+            let dest = patcher_root.join(filename);
+            if src.exists() {
+                std::fs::copy(&src, &dest)
+                    .map_err(|e| anyhow::anyhow!("Failed to copy {} to working directory: {}", filename, e))?;
+                report.working_dir_files_installed.push(filename.clone());
+            }
+        }
+
+        // 2. Configure event hooks in config.json
+        if let Some(hooks) = &install.hooks {
+            let mut cfg = crate::launcher::config::Config::load().unwrap_or_default();
+            let mut changed = false;
+
+            if let Some(bl) = &hooks.before_launch {
+                cfg.hooks.before_launch = bl.clone();
+                changed = true;
+                report.hooks_configured.insert("before_launch".into(), bl.clone());
+            }
+            if let Some(al) = &hooks.after_launch {
+                cfg.hooks.after_launch = al.clone();
+                changed = true;
+                report.hooks_configured.insert("after_launch".into(), al.clone());
+            }
+            if let Some(bp) = &hooks.before_patch {
+                cfg.hooks.before_patch = bp.clone();
+                changed = true;
+                report.hooks_configured.insert("before_patch".into(), bp.clone());
+            }
+            if let Some(ap) = &hooks.after_patch {
+                cfg.hooks.after_patch = ap.clone();
+                changed = true;
+                report.hooks_configured.insert("after_patch".into(), ap.clone());
+            }
+
+            if changed {
+                let _ = cfg.save();
+            }
+        }
+
+        // 3. Configure settings toggles
+        if let Some(settings) = &install.settings {
+            if let Some(mf) = settings.mod_files {
+                report.settings_updated.insert("mod_files".into(), mf);
+            }
+            if let Some(al) = settings.auto_launch {
+                report.settings_updated.insert("auto_launch".into(), al);
+            }
+            if let Some(en) = settings.enabled {
+                report.settings_updated.insert("enabled".into(), en);
+            }
+        }
+
+        Ok(report)
     }
 }
 
@@ -197,6 +416,33 @@ action       = "replace"
 enable  = []
 disable = []
 
+# --- Runtime memory patches (Auryn-style AOB) --------------------------
+# Applied to the live client at launch by the launch-patch engine. `pattern`
+# uses space-separated hex bytes with `?`/`??` wildcards; `patch` is the
+# replacement bytes written at (match + offset). `n` targets the Nth match.
+#
+# [[memory_patches]]
+# name    = "uncap_production"
+# target  = "Client.exe"
+# pattern = "0F B7 ? ? 3B D8 0F 47 ? 89 9C ? ? ? ? ? BA ? ? ? ? 48 8B"
+# patch   = "66 B8 FF FF"
+# offset  = 0
+# n       = 1
+
+# --- Install directives (optional) -------------------------------------------
+# Directs mabi-patcher to install binaries to its working directory, copy the
+# .mod file into the /mods folder, and configure launch hooks in settings.
+#
+# [install]
+# target_folder     = "mods"
+# working_dir_files = ["Auryn.exe"]
+#
+# [install.hooks]
+# before_launch = "Auryn.exe"
+#
+# [install.settings]
+# mod_files = true
+# enabled   = true
 
 # --- API settings (optional) -------------------------------------------------
 [api]
@@ -208,6 +454,32 @@ allow_remote = false
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_schema_parses_and_roundtrips() {
+        let toml_src = r#"
+[meta]
+name = "Auryn"
+version = "1.0.0"
+
+[install]
+target_folder = "mods"
+working_dir_files = ["Auryn.exe"]
+
+[install.hooks]
+before_launch = "Auryn.exe"
+
+[install.settings]
+mod_files = true
+enabled = true
+"#;
+        let pkg = ModPackage::from_str(toml_src).expect("should parse install table");
+        let install = pkg.install.expect("install settings present");
+        assert_eq!(install.target_folder.as_deref(), Some("mods"));
+        assert_eq!(install.working_dir_files, vec!["Auryn.exe"]);
+        assert_eq!(install.hooks.unwrap().before_launch.as_deref(), Some("Auryn.exe"));
+        assert_eq!(install.settings.unwrap().mod_files, Some(true));
+    }
 
     fn mod_with_path(path: &str) -> String {
         format!("[meta]\nname = \"t\"\nversion = \"1\"\n\n[[files]]\narchive_path = {:?}\naction = \"delete\"\n", path)
@@ -222,5 +494,56 @@ mod tests {
         }
         let long = format!("data/{}", "a".repeat(300));
         assert!(ModPackage::from_str(&mod_with_path(&long)).is_err());
+    }
+
+    #[test]
+    fn memory_patches_are_validated() {
+        let toml_valid = r#"
+[meta]
+name = "patch_test"
+version = "1"
+
+[[memory_patches]]
+name = "zoom"
+target = "Client.exe"
+pattern = "48 8B ? ? FF 52 ? 84 C0"
+patch = "90 90"
+offset = 0
+n = 1
+"#;
+        let pkg = ModPackage::from_str(toml_valid).expect("should parse valid memory patch");
+        assert_eq!(pkg.memory_patch_count(), 1);
+
+        let toml_invalid_token = r#"
+[meta]
+name = "patch_test"
+version = "1"
+
+[[memory_patches]]
+name = "bad_hex"
+pattern = "GG 8B ??"
+patch = "90"
+"#;
+        assert!(ModPackage::from_str(toml_invalid_token).is_err());
+    }
+
+    #[test]
+    fn meta_enabled_defaults_true_and_roundtrips() {
+        let legacy_toml = r#"
+[meta]
+name = "legacy_mod"
+version = "1.0"
+
+[[files]]
+archive_path = "data/db/a.xml"
+action = "delete"
+"#;
+        let mut pkg = ModPackage::from_str(legacy_toml).expect("legacy .mod without enabled should parse");
+        assert!(pkg.meta.enabled);
+
+        pkg.meta.enabled = false;
+        let serialized = pkg.to_toml().expect("should serialize .mod");
+        let reparsed = ModPackage::from_str(&serialized).expect("re-parsed .mod should be valid");
+        assert!(!reparsed.meta.enabled);
     }
 }

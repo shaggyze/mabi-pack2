@@ -589,6 +589,26 @@
               </div>
               <span id="mods-api-badge" class="api-badge" data-tooltip="tooltip_mods_api_badge">API :7331</span>
             </div>
+            <div class="mods-methods-bar" id="mods-methods-bar">
+              <span class="mods-methods-label" data-i18n="mods_install_methods">Install methods</span>
+              <label class="mods-method-pill" data-tooltip="tooltip_mods_method_data">
+                <span class="switch switch-sm"><input type="checkbox" id="mod-method-data" /><span class="slider"></span></span>
+                <span data-i18n="mods_method_data">data/ folder</span>
+              </label>
+              <label class="mods-method-pill" data-tooltip="tooltip_mods_method_it">
+                <span class="switch switch-sm"><input type="checkbox" id="mod-method-it" checked /><span class="slider"></span></span>
+                <span data-i18n="mods_method_it">.it (package/)</span>
+              </label>
+              <label class="mods-method-pill" data-tooltip="tooltip_mods_method_pack">
+                <span class="switch switch-sm"><input type="checkbox" id="mod-method-pack" /><span class="slider"></span></span>
+                <span data-i18n="mods_method_pack">.pack (package/)</span>
+              </label>
+              <label class="mods-method-pill" data-tooltip="tooltip_mods_method_mod_files">
+                <span class="switch switch-sm"><input type="checkbox" id="mod-method-mod-files" checked /><span class="slider"></span></span>
+                <span data-i18n="mods_method_mod_files">/mods/*.mod</span>
+              </label>
+              <span id="mods-profile-target" class="mods-profile-target"></span>
+            </div>
             <div id="mods-path" class="mods-path"></div>
             <div id="mods-online-toolbar" class="mods-toolbar" style="display:none">
               <input type="text" id="mods-search" class="form-input" placeholder="Search mods…" data-i18n-placeholder="mods_search_placeholder" />
@@ -940,16 +960,6 @@
               <span id="label-reset-login" data-i18n="label_reset_login">Clear WebView Login Cache (Fixes stuck 'Stay Logged In')</span>
               <button class="tab-btn" id="btn-reset-login-cache" style="padding:4px 12px; font-size:12px;" data-i18n="btn_reset_login_cache">Reset Cache</button>
             </div>
-              <hr style="border:0;border-top:1px solid var(--border-glass);margin:12px 0;">
-              <h4 style="margin:0 0 10px 0;" data-i18n="set_login_import">Session Import</h4>
-              <div style="display:flex;flex-direction:column;gap:6px;">
-                <button class="tab-btn" id="btn-launcher-import-session" data-tooltip="tooltip_import_session">
-                  <span id="btn-launcher-import-session-text">Import from Nexon Launcher</span>
-                </button>
-                <button class="tab-btn" id="btn-launcher-import-browser" data-i18n="btn_launcher_import_browser">Import from browser</button>
-                <button class="tab-btn" id="btn-launcher-import-kanan" data-i18n="btn_launcher_import_kanan" data-tooltip="tooltip_import_kanan">Import from Kanan</button>
-                <button class="tab-btn" id="btn-launcher-import-hyddwn" data-i18n="btn_launcher_import_hyddwn">Import from Hyddwn Launcher</button>
-              </div>
             <hr style="border:0;border-top:1px solid var(--border-glass);margin:12px 0;">
             <!-- Profile manager (moved from Launcher tab) -->
             <div class="card" id="launcher-profile-card" style="margin-bottom:12px;">
@@ -959,6 +969,7 @@
                   <option value="" data-i18n="launcher_no_profiles">— No profiles saved —</option>
                 </select>
                 <button class="tab-btn icon-btn" id="btn-profile-new" data-tooltip="tooltip_profile_new">+</button>
+                <button class="tab-btn icon-btn" id="btn-profile-edit" data-tooltip="tooltip_profile_edit">✎</button>
                 <button class="tab-btn icon-btn" id="btn-profile-delete" data-tooltip="tooltip_profile_delete">🗑</button>
               </div>
               <!-- Detect from installed launchers -->

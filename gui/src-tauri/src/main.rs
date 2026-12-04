@@ -170,6 +170,9 @@ fn gui_config_path() -> Option<std::path::PathBuf> {
 }
 
 fn main() -> Result<()> {
+    // `--app-bound-key`: isolated child that decrypts a browser's v20 key and exits,
+    // so a crash in the browser's COM elevator can never take down the GUI.
+    mabi_pack2::launcher::cookie_dec::run_app_bound_key_if_requested();
     // Copied as nexon_client.exe during a game launch: act as the stub and exit.
     mabi_pack2::launcher::launch::run_stub_if_requested();
     // `mcp`: built-in MCP server on stdio for AI clients.
