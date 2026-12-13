@@ -155,9 +155,38 @@ fn valid_filename(name: &str) -> bool {
         ]
         .contains(&name.split('.').next().unwrap_or("").to_lowercase().as_str())
 }
+/// The folder that holds the installed `.mod` files (the game "mods" dir). Callers pass
+/// either it or its `community` subfolder.
+fn mods_root(root: &Path) -> &Path {
+    if root.file_name().is_some_and(|n| n.eq_ignore_ascii_case("community")) {
+        root.parent().unwrap_or(root)
+    } else {
+        root
+    }
+}
 fn account_dir(root: &Path, owner: &str) -> PathBuf {
     let key = format!("{:x}", Sha256::digest(owner.to_lowercase().as_bytes()));
     root.join(&key[..16])
+}
+#[cfg(test)]
+static TEST_STATE_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// Base for the **subscription manifest** (`subscriptions.json`). It must be a stable,
+/// launch-independent location: a startup self-update relaunches into the new exe from a
+/// path the mods-dir resolver can't always reproduce, so keeping the manifest under the
+/// mods dir made `state()` miss every launch and re-download each subscription forever.
+/// The per-user data dir (%APPDATA%/mabi-patcher) is fixed regardless of how the exe is
+/// launched.
+///
+/// The downloaded packages are NOT here: they are written straight into the mods folder
+/// under their original filename (an archive's header key depends on that name), and the
+/// generated `.mod` files reference them by that bare name, so `mods/` stays portable.
+/// Extracted outputs (the .mod and Auryn.exe/dll/asi) go to the game dir via `root`.
+fn state_base() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_STATE_ROOT.get() {
+        return path.clone();
+    }
+    crate::launcher::profile::data_dir().join("community")
 }
 fn state(dir: &Path, owner: &str) -> Result<State, String> {
     // The current manifest first; a missing or corrupt one falls back to the previous copy.
@@ -277,7 +306,13 @@ enabled = true
     );
     let _ = fs::write(&target, toml);
 }
-fn install(token: &str, dir: &Path, item: &CommunityMod, root: &Path) -> Result<Subscription, String> {
+/// Download one community mod and place it in the mods folder: the archive keeps its exact
+/// filename (archive headers depend on it) and the generated `.mod` references it by that
+/// bare name, so `mods/` stays self-contained and portable.
+fn install(token: &str, root: &Path, item: &CommunityMod) -> Result<Subscription, String> {
+    let mods_dir = mods_root(root);
+    fs::create_dir_all(mods_dir)
+        .map_err(|e| format!("Could not create the mods folder {}: {}", mods_dir.display(), e))?;
     validate_item(item)?;
     let response = client()?
         .get(format!("{}{}", origin(), item.download))
@@ -295,21 +330,17 @@ fn install(token: &str, dir: &Path, item: &CommunityMod, root: &Path) -> Result<
     if bytes.len() as u64 != item.size || format!("{:x}", Sha256::digest(&bytes)) != item.sha256 {
         return Err("Mod integrity check failed; previous version was kept.".into());
     }
-    // Archive headers depend on their filename: preserve it, isolate mods in
-    // separate stable-ID directories instead of renaming private packages.
-    let item_dir = dir.join(&item.id);
-    fs::create_dir_all(&item_dir).map_err(|e| e.to_string())?;
+    // Archive headers depend on their filename, so the package keeps its exact name and
+    // lives directly in the mods folder (no per-id subfolder): the generated .mod then
+    // references it by a bare filename, and mod + package together stay portable.
     let filename = item.filename.clone();
-    let destination = item_dir.join(&filename);
-    let temporary = item_dir.join(format!("{}.pending", item.id));
+    let destination = mods_dir.join(&filename);
+    let temporary = mods_dir.join(format!(".{}.pending", item.id));
     fs::write(&temporary, &bytes).map_err(|e| e.to_string())?;
-    replace_file(&temporary, &destination)?;
+    // Atomic replace: a failed write leaves the previous package untouched.
+    fs::rename(&temporary, &destination)
+        .map_err(|e| format!("Could not store {}: {}", destination.display(), e))?;
 
-    let mods_dir = if root.file_name().is_some_and(|n| n.eq_ignore_ascii_case("community")) {
-        root.parent().unwrap_or(root)
-    } else {
-        root
-    };
     let working_dir = mods_dir
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -317,10 +348,9 @@ fn install(token: &str, dir: &Path, item: &CommunityMod, root: &Path) -> Result<
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
     if item.format == "mod" {
-        let dest_mod = mods_dir.join(&filename);
-        let _ = fs::copy(&destination, &dest_mod);
-        let _ = crate::mod_file::ModPackage::load(&dest_mod)
-            .map(|pkg| pkg.apply_install_directives(&item_dir, &working_dir));
+        // The package IS the .mod: it was written straight into the mods folder.
+        let _ = crate::mod_file::ModPackage::load(&destination)
+            .map(|pkg| pkg.apply_install_directives(mods_dir, &working_dir));
     } else if item.format == "zip" {
         let mut extracted_mod = false;
         if let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(&bytes)) {
@@ -359,7 +389,7 @@ fn install(token: &str, dir: &Path, item: &CommunityMod, root: &Path) -> Result<
                 extracted_mod = true;
                 for mod_path in mod_files {
                     let _ = crate::mod_file::ModPackage::load(&mod_path)
-                        .map(|pkg| pkg.apply_install_directives(&item_dir, &working_dir));
+                        .map(|pkg| pkg.apply_install_directives(mods_dir, &working_dir));
                 }
             }
         }
@@ -418,26 +448,25 @@ fn sync_with_token(
     unsubscribe: Option<&str>,
 ) -> Result<SyncResult, String> {
     let feed = fetch_feed(token)?;
-    let dir = account_dir(root, &feed.owner);
-    let mut state = state(&dir, &feed.owner)?;
+    let mods_dir = mods_root(root);
+    // The subscription manifest lives in the stable data dir (see state_base): a startup
+    // self-update relaunches into a path the mods-dir resolver cannot always reproduce, and
+    // a manifest that is not found makes every launch re-download the subscriptions.
+    let state_dir = account_dir(&state_base(), &feed.owner);
+    let mut state = state(&state_dir, &feed.owner)?;
     if let Some(id) = unsubscribe {
         if !hex(id, 32) {
             return Err("Invalid Community mod ID.".into());
         }
         // Unsubscribe stops updates; keep the downloaded mod as the user's file.
         state.subscriptions.remove(id);
-        save_state(&dir, &state)?;
+        save_state(&state_dir, &state)?;
         if let Ok(c) = client() {
             let _ = c
                 .post(format!("{}/api/community/mods/{}/unsubscribe", origin(), id))
                 .bearer_auth(token)
                 .send();
         }
-        let mods_dir = if root.file_name().is_some_and(|n| n.eq_ignore_ascii_case("community")) {
-            root.parent().unwrap_or(root)
-        } else {
-            root
-        };
         if let Ok(rd) = fs::read_dir(mods_dir) {
             for entry in rd.flatten() {
                 let path = entry.path();
@@ -472,7 +501,7 @@ fn sync_with_token(
         }
         let current = state.subscriptions.get(&item.id);
         if let Some(previous) = current {
-            let file = dir.join(&item.id).join(&previous.filename);
+            let file = mods_dir.join(&previous.filename);
             if file.exists() {
                 let bytes = fs::read(&file).map_err(|e| e.to_string())?;
                 if format!("{:x}", Sha256::digest(&bytes)) != previous.sha256 {
@@ -494,15 +523,15 @@ fn sync_with_token(
             ));
             continue;
         }
-        match install(token, &dir, item, root) {
+        match install(token, root, item) {
             Ok(installed) => {
                 let old = state
                     .subscriptions
                     .insert(item.id.clone(), installed.clone());
-                save_state(&dir, &state)?;
+                save_state(&state_dir, &state)?;
                 if let Some(old) = old {
                     if old.filename != installed.filename {
-                        let _ = fs::remove_file(dir.join(&item.id).join(old.filename));
+                        let _ = fs::remove_file(mods_dir.join(old.filename));
                     }
                 }
                 updated.push(item.title.clone());
@@ -662,13 +691,16 @@ mod tests {
         });
         let root =
             std::env::temp_dir().join(format!("mabi-community-network-{}", std::process::id()));
+        // Pin the manifest base to this test's temp root (production: the stable data dir).
+        let _ = TEST_STATE_ROOT.set(root.clone());
         let id = "a".repeat(32);
-        let file = account_dir(&root, "alice").join(&id).join("pmg-edit.it");
+        // The package sits directly in the mods folder, under its original filename.
+        let file = root.join("pmg-edit.it");
         let result = sync_with_token(&root, "fixture-token", None, None).unwrap();
         assert!(result.updated.is_empty());
         assert!(!file.exists());
         let first = sync_with_token(&root, "fixture-token", Some(&id), None).unwrap();
-        assert_eq!(first.updated.len(), 1);
+        assert_eq!(first.updated.len(), 1, "update failed: {:?}", first.errors);
         assert_eq!(fs::read(&file).unwrap(), b"old native archive");
         {
             let mut state = data.lock().unwrap();

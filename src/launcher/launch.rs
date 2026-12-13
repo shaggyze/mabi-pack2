@@ -36,12 +36,22 @@ pub const TICKET_MAP_ENV: &str = "MABI_PATCHER_TICKET_MAP";
 /// Client.exe argument carrying the mapping name when the environment is lost
 /// (elevated launch through ShellExecuteEx). The game ignores unknown arguments.
 pub const TICKET_MAP_ARG: &str = "--mabi-map";
+/// Env var naming the per-launch ticket *file*: the shim's fallback when the
+/// one-shot mapping is already consumed, zeroed or was never named.
+pub const TICKET_FILE_ENV: &str = "MABI_PATCHER_TICKET_FILE";
+/// Client.exe argument carrying that file's path when the environment is lost
+/// (elevated launch through ShellExecuteEx). The game ignores unknown arguments.
+pub const TICKET_FILE_ARG: &str = "--mabi-ticket-file";
 /// Kernel object names: all session-local, all per launch except the launch lock.
 const TICKET_MAP_PREFIX: &str = r"Local\mabi-patcher.ticket.";
 const STUB_EVENT_PREFIX: &str = r"Local\mabi-patcher.stub.";
 /// Named mutex serializing launches (see `win::LaunchLock`).
 #[cfg(windows)]
 const LAUNCH_MUTEX: &str = r"Local\mabi-patcher.launch";
+/// Set for the whole time a game session is being served: the fixed SDK pipe name is
+/// owned then, so any other launch (including one from another mabi-patcher process)
+/// must refuse instead of creating a second server on the same name.
+const SERVING_EVENT: &str = r"Local\mabi-patcher.serving";
 /// Ticket mapping layout: [magic u32 LE][len u32 LE][UTF-8 ticket], zero padded.
 pub const TICKET_MAP_CAPACITY: usize = 4096;
 pub const TICKET_MAP_MAGIC: u32 = u32::from_le_bytes(*b"MPT1");
@@ -181,6 +191,14 @@ fn params_with_map_arg(params: &str, map_name: &str) -> String {
     }
 }
 
+/// Client.exe parameters with the ticket-file path appended, quoted (a user
+/// profile path can contain spaces). Used where UAC drops the environment.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn params_with_ticket_file_arg(params: &str, file: &str) -> String {
+    let arg = format!("{} \"{}\"", TICKET_FILE_ARG, file);
+    if params.is_empty() { arg } else { format!("{} {}", params, arg) }
+}
+
 /// The mapping name from a `--mabi-map <name>` pair in a command line (as the
 /// shim finds it), if it is a valid ticket mapping name.
 pub fn map_name_from_command_line(cmdline: &str) -> Option<&str> {
@@ -229,11 +247,17 @@ fn decode_ticket_map(view: &[u8]) -> Option<String> {
 /// `key` set to `value` (replacing any existing one, case-insensitively), sorted
 /// by key the way Windows keeps it.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn env_block_with(vars: Vec<(Vec<u16>, Vec<u16>)>, key: &str, value: &str) -> Vec<u16> {
+/// A CreateProcessW environment block with several key/value pairs set at once (a
+/// launch carries both the ticket mapping name and the ticket file path).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn env_block_with_pairs(vars: Vec<(Vec<u16>, Vec<u16>)>, pairs: &[(&str, &str)]) -> Vec<u16> {
     let upper = |k: &[u16]| String::from_utf16_lossy(k).to_uppercase();
-    let key_up = key.to_uppercase();
-    let mut entries: Vec<(Vec<u16>, Vec<u16>)> = vars.into_iter().filter(|(k, _)| upper(k) != key_up).collect();
-    entries.push((key.encode_utf16().collect(), value.encode_utf16().collect()));
+    let keys: Vec<String> = pairs.iter().map(|(k, _)| k.to_uppercase()).collect();
+    let mut entries: Vec<(Vec<u16>, Vec<u16>)> =
+        vars.into_iter().filter(|(k, _)| !keys.contains(&upper(k))).collect();
+    for (key, value) in pairs {
+        entries.push((key.encode_utf16().collect(), value.encode_utf16().collect()));
+    }
     entries.sort_by_cached_key(|(k, _)| upper(k));
     let mut block = Vec::new();
     for (k, v) in entries {
@@ -365,16 +389,24 @@ pub fn launch_official_with(
         }
         // Only a Nexon-signed client gets the ticket; held open until it has started.
         let _verified = super::signature::verify_nexon_client(client_exe)?;
-        let passport = auth::prepare_launch(session)?;
-        let config = fetch_launch_config_mut(session)?;
-        let args = config.build_args(&passport);
+        let (passport, args, patch_available) = if let (Some(p), Some(a)) = (
+            session.pre_launch_passport.take(),
+            session.pre_launch_args.take(),
+        ) {
+            (p, a, session.pre_launch_patch_available.take().unwrap_or(false))
+        } else {
+            let passport = auth::prepare_launch(session)?;
+            let config = fetch_launch_config_mut(session)?;
+            let args = config.build_args(&passport);
+            (passport, args, config.patch_available)
+        };
         log::info!("Launch: {} ({} args)", client_exe.display(), args.len());
         let session: &NexonSession = session;
         let base = LaunchInfo {
             pid: 0,
             executable: client_exe.display().to_string(),
             argument_count: args.len(),
-            patch_available: config.patch_available,
+            patch_available,
             session_expires_in: session.refreshed_expires_in,
         };
         let started = |pid: u32| on_started(&LaunchInfo { pid, ..base.clone() }, session);
@@ -456,6 +488,15 @@ mod wine {
         }
         let wine = wine_runner();
 
+        // Perform Nexon HTTPS auth/config requests natively on Linux so the Wine
+        // child doesn't have to rely on Wine's Schannel/TLS stack.
+        let passport = auth::prepare_launch(session)?;
+        let config = fetch_launch_config_mut(session)?;
+        let args = config.build_args(&passport);
+        session.pre_launch_passport = Some(passport);
+        session.pre_launch_args = Some(args);
+        session.pre_launch_patch_available = Some(config.patch_available);
+
         // Hand the session over through a private, freshly created temp file.
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -469,6 +510,9 @@ mod wine {
             f.write_all(serde_json::to_string(session)?.as_bytes())?;
         }
         let result = run_child(session, &wine, &exe, &file, client_exe, wait, on_started);
+        session.pre_launch_passport = None;
+        session.pre_launch_args = None;
+        session.pre_launch_patch_available = None;
         let _ = std::fs::remove_file(&file);
         result
     }
@@ -786,6 +830,68 @@ pub fn run_hook_cmd(cmd: &str, working_dir: &Path) -> Result<String> {
     Ok(combined)
 }
 
+/// What currently occupies the fixed Nexon SDK pipe name. Created first-instance
+/// only, so a stale or foreign owner is exactly what makes a launch fail with
+/// "pipe already in use" -- and the reason is often not what the old message said
+/// (it is usually one of our own clients, or a leftover from a previous launch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeState {
+    /// Nobody owns the name: a launch can create it.
+    Free,
+    /// The name exists but nothing takes a connection: an old/abandoned instance,
+    /// or a frozen server. Windows reaps it once its owner closes the handle.
+    Stale,
+    /// A server is listening and accepts connections: genuinely in use.
+    Locked,
+}
+
+impl PipeState {
+    pub fn is_free(self) -> bool {
+        self == PipeState::Free
+    }
+}
+
+/// Classify the Nexon SDK pipe name without disturbing a live server for long
+/// (at most one probe connection is opened, in the error path only).
+pub fn probe_pipe() -> PipeState {
+    #[cfg(windows)]
+    {
+        win::probe_pipe()
+    }
+    #[cfg(not(windows))]
+    {
+        PipeState::Free
+    }
+}
+
+/// The process that owns the SDK pipe: (pid, image name when it can be read).
+pub fn pipe_holder() -> Option<(u32, Option<String>)> {
+    #[cfg(windows)]
+    {
+        win::pipe_holder()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// One-line description of the current pipe state, for logs and diagnostics.
+pub fn describe_pipe() -> String {
+    let state = probe_pipe();
+    let holder = pipe_holder();
+    let who = match &holder {
+        Some((pid, Some(name))) => format!("{} (pid {})", name, pid),
+        Some((pid, None)) => format!("pid {}", pid),
+        None => "an unknown program".to_string(),
+    };
+    match state {
+        PipeState::Free => "The Nexon SDK pipe is free.".to_string(),
+        PipeState::Stale => format!("The Nexon SDK pipe is held by {}, which is not answering (a stale or frozen instance).", who),
+        PipeState::Locked => format!("The Nexon SDK pipe is in use by {}.", who),
+    }
+}
+
 /// True if a hook's cmd run failed because its program needs elevation
 /// (ERROR_ELEVATION_REQUIRED = 740, or cmd's English message for it).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1001,6 +1107,10 @@ mod win {
         name: String,
     }
 
+    // Moved (never shared) into the launch watcher so the mapping lives as long as the
+    // game; a raw view pointer is not Send on its own.
+    unsafe impl Send for TicketMapping {}
+
     impl TicketMapping {
         fn create(ticket: &str, sd: &UserOnlySd) -> Result<TicketMapping> {
             use winapi::um::memoryapi::{CreateFileMappingW, MapViewOfFile, FILE_MAP_WRITE};
@@ -1034,6 +1144,104 @@ mod win {
             };
             wipe(&mut bytes);
             result
+        }
+    }
+
+    /// The per-launch ticket file: the same payload as the mapping, in a user-only
+    /// file next to the shim. Unlike the mapping it is *not* one-shot -- it lives
+    /// for the whole game session and is deleted when the game exits -- so a late
+    /// or second shim `init` still finds the passport. That is the case the
+    /// one-shot mapping loses, and the reason the client sometimes reports that it
+    /// could not obtain NXLAuth.
+    struct TicketFile {
+        path: PathBuf,
+    }
+
+    impl TicketFile {
+        fn create(ticket: &str, dir: &Path, sd: &UserOnlySd) -> Result<TicketFile> {
+            use winapi::um::fileapi::{CreateFileW, WriteFile};
+            // Raw values: the same calls the Win32 CREATE_ALWAYS path uses.
+            const GENERIC_WRITE: DWORD = 0x4000_0000;
+            const CREATE_ALWAYS: DWORD = 2;
+            const FILE_ATTRIBUTE_NORMAL: DWORD = 0x80;
+            let path = dir.join(format!("ticket.{}.bin", new_guid()?));
+            let mut bytes = encode_ticket_map(ticket)?;
+            let mut sa = sd.attributes();
+            let wpath = wide(&path.to_string_lossy());
+            let handle = Handle(unsafe {
+                CreateFileW(
+                    wpath.as_ptr(),
+                    GENERIC_WRITE,
+                    0,
+                    &mut sa,
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                )
+            });
+            if !handle.valid() {
+                let err = unsafe { GetLastError() };
+                wipe(&mut bytes);
+                return Err(os_err("CreateFile(ticket file)", err));
+            }
+            let mut written: DWORD = 0;
+            let ok = unsafe {
+                WriteFile(
+                    handle.raw(),
+                    bytes.as_ptr() as *const _,
+                    bytes.len() as DWORD,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            wipe(&mut bytes);
+            if ok == 0 || written as usize != TICKET_MAP_CAPACITY {
+                let err = unsafe { GetLastError() };
+                // No TicketFile guard exists yet, so a partial file (it can contain part of
+                // the passport) would be left behind.
+                drop(handle);
+                let _ = std::fs::remove_file(&path);
+                return Err(os_err("WriteFile(ticket file)", err));
+            }
+            Ok(TicketFile { path })
+        }
+
+        fn path_str(&self) -> String {
+            self.path.to_string_lossy().to_string()
+        }
+    }
+
+    impl Drop for TicketFile {
+        /// Removed as soon as the game it was written for is gone (moved into the
+        /// launch watcher), or immediately if the launch fails before that.
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    /// Delete `ticket.*.bin` files that an earlier launch abandoned. The normal
+    /// cleanup runs in the launch watcher, which never runs when the launcher was
+    /// closed (or a `--no-wait` launch returned) while the game was still up -- and
+    /// those files hold the launch passport. A live session's file is minutes old, so
+    /// only files older than a day are treated as abandoned.
+    fn sweep_stale_ticket_files(dir: &Path) {
+        const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let now = std::time::SystemTime::now();
+        for ent in rd.flatten() {
+            let path = ent.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if !(name.starts_with("ticket.") && name.ends_with(".bin")) {
+                continue;
+            }
+            let abandoned = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age > MAX_AGE);
+            if abandoned && std::fs::remove_file(&path).is_ok() {
+                log::info!("[Launcher] Removed an abandoned fallback ticket file from an earlier launch");
+            }
         }
     }
 
@@ -1175,11 +1383,19 @@ mod win {
         if SHIM_DLL.is_empty() {
             return Err(anyhow!("This build has no embedded nxl3p shim — rebuild for Windows."));
         }
-        // Held until the shim has the ticket (or we gave up) and this launch's
-        // pipe server is stopped: the SDK pipe name is fixed.
-        let lock = LaunchLock::acquire()?;
+        // Multiclient is a supported case: every launch makes its own pipe server instance
+        // (the pipe name is fixed but PIPE_UNLIMITED_INSTANCES allows several servers), and
+        // the shared SERVED_CLIENTS registry lets any instance serve whichever launched game
+        // connects with that game's own ticket. The launch mutex only serializes the
+        // "create pipe -> shim ready" window; it is not held for the game session.
+        let _launch_lock = LaunchLock::acquire()?;
+        // Logged up front: an old/locked/frozen pipe is the usual reason a launch
+        // fails before Client.exe even starts, and the log line says which one.
+        log::info!("SDK pipe before launch: {}", describe_pipe());
         // 1. Deploy stub (copy of ourselves) + shim.
         let dir = deploy_dir()?;
+        // Passport-bearing fallback files from launches whose cleanup never ran.
+        sweep_stale_ticket_files(&dir);
         let stub = dir.join("nexon_client.exe");
         let me = std::env::current_exe()?;
         sync_file(&stub, Some(&me), None).map_err(|e| anyhow!("deploy stub: {}", e))?;
@@ -1194,6 +1410,16 @@ mod win {
         // 2. Ticket mapping + its ready event, both user-only and per launch.
         let sd = UserOnlySd::new()?;
         let mapping = TicketMapping::create(ticket, &sd)?;
+        // Same payload, but session-long: the shim's fallback for a late or second
+        // init (the mapping is deliberately one-shot and is consumed at once).
+        let ticket_file = match TicketFile::create(ticket, &dir, &sd) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                log::warn!("[Launcher] Could not write the fallback ticket file ({}); the shim gets the mapping only", e);
+                None
+            }
+        };
+        let ticket_file_path = ticket_file.as_ref().map(TicketFile::path_str).unwrap_or_default();
         let shim_ready = private_event(&ready_event_name(&mapping.name), &sd)?;
 
         // 3. The stub, with its own exit event and our PID (it quits when we do).
@@ -1225,7 +1451,7 @@ mod win {
         //    the environment, so the name rides on the command line too.
         let game_dir = client_exe.parent().unwrap_or(Path::new("."));
         let params = args.iter().map(|a| super::quote_arg(a)).collect::<Vec<_>>().join(" ");
-        let (game, pipe) = match create_suspended(client_exe, &params, game_dir, &mapping.name) {
+        let (game, pipe) = match create_suspended(client_exe, &params, game_dir, &mapping.name, &ticket_file_path) {
             Ok((process, thread)) => {
                 let pipe = match PipeServer::start(ticket, hashed_user_no, &process, &sd) {
                     Ok(p) => p,
@@ -1244,7 +1470,13 @@ mod win {
             }
             Err(code) if code == ERROR_ELEVATION_REQUIRED => {
                 log::info!("Client.exe requires elevation; starting it through ShellExecuteEx");
-                let process = shell_execute(client_exe, &params_with_map_arg(&params, &mapping.name), game_dir)?;
+                let mapped = params_with_map_arg(&params, &mapping.name);
+                let elevated = if ticket_file_path.is_empty() {
+                    mapped
+                } else {
+                    params_with_ticket_file_arg(&mapped, &ticket_file_path)
+                };
+                let process = shell_execute(client_exe, &elevated, game_dir)?;
                 let pipe = match PipeServer::start(ticket, hashed_user_no, &process, &sd) {
                     Ok(p) => p,
                     Err(e) => {
@@ -1260,11 +1492,13 @@ mod win {
         log::info!("Client.exe launched pid={}", pid);
         on_started(pid);
 
-        // 5. Even without `wait`, stay until the shim has taken the ticket (or the game
-        //    exits, or the timeout passes) so the SDK pipe can serve Client.exe, then
-        //    give the SDK a short grace period to finish its pipe requests. The pipe
-        //    is only needed during start-up (a no-wait CLI launch exits right after
-        //    this), so stop it then and release the launch lock.
+        // 5. Even without `wait`, stay until the shim has taken the ticket (or the
+        //    game exits, or the timeout passes) so the SDK pipe can serve Client.exe,
+        //    then give the SDK a short grace period to finish its pipe requests. The
+        //    pipe itself is kept open for the whole game session (see 6): the client
+        //    can take the ticket at once and only ask for its SDK configuration
+        //    minutes later, and a pipe that closed in between is exactly what makes
+        //    it report that it could not obtain NXLAuth.
         let handles = [shim_ready.raw(), game.raw()];
         let waited = std::time::Instant::now();
         let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), FALSE, SHIM_READY_TIMEOUT_MS) };
@@ -1272,22 +1506,35 @@ mod win {
             log::info!("nxl3p shim took the ticket after {} s", waited.elapsed().as_secs());
             std::thread::sleep(std::time::Duration::from_millis(SHIM_GRACE_MS));
         } else if r == WAIT_TIMEOUT {
-            log::warn!("nxl3p shim did not report ready within {} s; closed the ticket mapping", SHIM_READY_TIMEOUT_MS / 1000);
+            log::warn!(
+                "nxl3p shim did not report ready within {} s; the ticket mapping stays open until the game exits",
+                SHIM_READY_TIMEOUT_MS / 1000
+            );
             log_nexon_modules(pid);
         }
-        // The shim has the ticket, the game is gone, or we gave up: wipe and close it.
-        drop(mapping);
+        // The shim has the ticket, the game is gone, or we gave up: the ready event is
+        // no longer needed. The ticket mapping is kept alive until the game exits
+        // (dropped in the watcher): a late or second SDK init then finds the mapping
+        // instead of "ticket mapping not found", which is one of the ways the client
+        // ends up reporting that it could not obtain NXLAuth.
         drop(shim_ready);
-        pipe.stop();
-        drop(lock);
 
-        // 6. Watcher: game exit → stub exit (runs to completion only with `wait`).
+        // 6. Watcher: game exit -> stub exit + SDK pipe shutdown (runs to completion
+        //    only with `wait`). Moving the pipe server here keeps it serving for the
+        //    whole game session; its server thread already exits when the game does.
+        //    While it runs, the SERVING_EVENT it published makes any other launch (this
+        //    process or another mabi-patcher) refuse instead of sharing the pipe name.
         let (mut stub_child, stub_exit) = stub_guard.disarm();
         let watcher = std::thread::spawn(move || {
             unsafe {
                 WaitForSingleObject(game.raw(), INFINITE);
                 SetEvent(stub_exit.raw());
             }
+            // Zero, unmap and close the ticket mapping and delete the fallback file
+            // now that the game is gone.
+            drop(mapping);
+            drop(ticket_file);
+            pipe.stop();
             std::thread::sleep(std::time::Duration::from_millis(200));
             let _ = stub_child.kill();
             let _ = stub_child.wait();
@@ -1299,15 +1546,26 @@ mod win {
         Ok(pid)
     }
 
-    /// CreateProcessW(CREATE_SUSPENDED) with `TICKET_MAP_ENV=<map_name>` added to
-    /// our environment. Returns (process, main thread) or the Win32 error code.
-    fn create_suspended(exe: &Path, params: &str, dir: &Path, map_name: &str) -> std::result::Result<(Handle, Handle), DWORD> {
+    /// CreateProcessW(CREATE_SUSPENDED) with `TICKET_MAP_ENV=<map_name>` and
+    /// `TICKET_FILE_ENV=<ticket file>` added to our environment. Returns (process,
+    /// main thread) or the Win32 error code.
+    fn create_suspended(
+        exe: &Path,
+        params: &str,
+        dir: &Path,
+        map_name: &str,
+        ticket_file: &str,
+    ) -> std::result::Result<(Handle, Handle), DWORD> {
         use winapi::um::processthreadsapi::{CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
         use winapi::um::winbase::{CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, STARTF_USESHOWWINDOW};
         let vars = std::env::vars_os()
             .map(|(k, v)| (k.encode_wide().collect(), v.encode_wide().collect()))
             .collect();
-        let mut env = env_block_with(vars, TICKET_MAP_ENV, map_name);
+        let mut env = if ticket_file.is_empty() {
+            env_block_with_pairs(vars, &[(TICKET_MAP_ENV, map_name)])
+        } else {
+            env_block_with_pairs(vars, &[(TICKET_MAP_ENV, map_name), (TICKET_FILE_ENV, ticket_file)])
+        };
         let app = wide(&exe.to_string_lossy());
         let mut cmdline = wide(&format!("\"{}\" {}", exe.display(), params));
         let dir = wide(&dir.to_string_lossy());
@@ -1393,6 +1651,10 @@ mod win {
     struct PipeServer {
         pipe: Handle,
         stop: Handle,
+        /// Keeps the shared SERVING_EVENT handle open while this session is served.
+        _serving: Handle,
+        /// Client.exe this instance was created for (its registry entry is removed on stop).
+        game_pid: DWORD,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -1400,13 +1662,188 @@ mod win {
     const MAX_PIPE_FRAME: usize = 1 << 16;
     /// How long one connect / read / write may wait before it is re-checked or dropped.
     const PIPE_IO_TIMEOUT_MS: u32 = 30_000;
+    /// PID of whatever already owns the Nexon SDK pipe, if it can be determined.
+    fn pipe_owner_pid() -> Option<u32> {
+        use std::os::windows::io::AsRawHandle;
+        use winapi::um::winbase::GetNamedPipeServerProcessId;
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(NEXON_PIPE_NAME).ok()?;
+        let mut pid: u32 = 0;
+        let ok = unsafe { GetNamedPipeServerProcessId(file.as_raw_handle() as HANDLE, &mut pid) };
+        (ok != 0 && pid != 0).then_some(pid)
+    }
+
+    /// Best-effort image name of `pid` ("Client.exe", "NexonLauncher.exe", ...).
+    fn process_name(pid: u32) -> Option<String> {
+        use std::os::windows::ffi::OsStringExt;
+        use winapi::um::processthreadsapi::OpenProcess;
+        use winapi::um::winbase::QueryFullProcessImageNameW;
+        use winapi::um::winnt::PROCESS_QUERY_LIMITED_INFORMATION;
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
+        if raw.is_null() {
+            return None;
+        }
+        let _guard = Handle(raw);
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(raw, 0, buf.as_mut_ptr(), &mut len) } == 0 || len == 0 {
+            return None;
+        }
+        let path = std::ffi::OsString::from_wide(&buf[..len as usize]);
+        std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string())
+    }
+
+    /// How long one probe waits for a connectable instance before calling the name
+    /// stale/frozen.
+    const PIPE_PROBE_WAIT_MS: u32 = 250;
+
+    /// The process holding the SDK pipe name, if it can be determined.
+    pub(super) fn pipe_holder() -> Option<(u32, Option<String>)> {
+        let pid = pipe_owner_pid()?;
+        Some((pid, process_name(pid)))
+    }
+
+    /// Classify the pipe name. `WaitNamedPipe` answers `FILE_NOT_FOUND` only for a
+    /// name nobody owns; anything else means the name exists but cannot be taken
+    /// (a hung/frozen server, or every instance is busy).
+    pub(super) fn probe_pipe() -> super::PipeState {
+        use winapi::shared::winerror::{ERROR_FILE_NOT_FOUND, ERROR_SEM_TIMEOUT};
+        use winapi::um::namedpipeapi::WaitNamedPipeW;
+        let name = wide(NEXON_PIPE_NAME);
+        if unsafe { WaitNamedPipeW(name.as_ptr(), PIPE_PROBE_WAIT_MS) } != 0 {
+            return super::PipeState::Locked;
+        }
+        match unsafe { GetLastError() } {
+            ERROR_FILE_NOT_FOUND => super::PipeState::Free,
+            // ERROR_SEM_TIMEOUT (121) and friends: the name exists, no instance
+            // could be taken within the wait -- old, abandoned or frozen.
+            ERROR_SEM_TIMEOUT => super::PipeState::Stale,
+            _ => super::PipeState::Stale,
+        }
+    }
+
+    /// "The SDK pipe name is taken" error that says who holds it and what that
+    /// means, instead of always blaming the Nexon Launcher.
+    fn pipe_busy_error() -> anyhow::Error {
+        let state = probe_pipe();
+        let holder = pipe_holder();
+        let who = match &holder {
+            Some((pid, Some(name))) => format!("{} (pid {})", name, pid),
+            Some((pid, None)) => format!("a process with id {}", pid),
+            None => "another program".to_string(),
+        };
+        let lower = holder
+            .as_ref()
+            .and_then(|(_, n)| n.as_deref())
+            .map(|n| n.to_ascii_lowercase())
+            .unwrap_or_default();
+        match state {
+            super::PipeState::Stale => anyhow!(
+                "The Nexon SDK pipe is held by {}, which is not responding (an old or frozen Nexon/Mabinogi instance). Close that program -- or reboot if it is gone from Task Manager -- and try again.",
+                who
+            ),
+            _ if lower.contains("nexonlauncher") || lower.contains("nexon launcher") => anyhow!(
+                "The Nexon Launcher ({}) is running and owns the Nexon SDK pipe. Close it, then launch from mabi-patcher again.",
+                who
+            ),
+            _ if lower.contains("client.exe") || lower.contains("nexon_client") => anyhow!(
+                "Mabinogi is already running under the Nexon SDK pipe ({}). Close that client, or wait for it to finish starting, then try again.",
+                who
+            ),
+            _ if lower.contains("mabi-patcher") => anyhow!(
+                "Another mabi-patcher is still starting a game ({}). Wait for it to finish, then try again.",
+                who
+            ),
+            _ => anyhow!(
+                "The Nexon SDK pipe is in use by {} ({}). Close it and try again.",
+                who,
+                match state {
+                    super::PipeState::Locked => "still answering",
+                    _ => "not answering",
+                }
+            ),
+        }
+    }
+
+    /// How many game sessions this process is serving. Each session has its own pipe server
+    /// instance (one instance serves one client), so multiclient adds instances; the count
+    /// keeps the shared SERVING_EVENT set until the last one stops.
+    static OWN_SERVING_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    /// True while this process is serving at least one game session.
+    fn own_serving_any() -> bool {
+        OWN_SERVING_COUNT.load(std::sync::atomic::Ordering::Relaxed) > 0
+    }
+
+    /// One game this process started and is serving: which Client.exe gets which ticket.
+    struct ServedClient {
+        pid: u32,
+        ticket: String,
+        hashed_user_no: String,
+    }
+
+    /// Every game this process serves, shared by all pipe server instances. The pipe name is
+    /// fixed and one instance accepts one client, so Windows may hand a client to any idle
+    /// instance; looking the credentials up by client PID makes the instances interchangeable
+    /// and guarantees each client receives its own ticket (multiclient).
+    static SERVED_CLIENTS: std::sync::Mutex<Vec<ServedClient>> = std::sync::Mutex::new(Vec::new());
+
+    fn register_served(pid: u32, ticket: &str, hashed_user_no: &str) {
+        let mut list = SERVED_CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+        list.push(ServedClient {
+            pid,
+            ticket: ticket.to_string(),
+            hashed_user_no: hashed_user_no.to_string(),
+        });
+    }
+
+    fn unregister_served(pid: u32) {
+        let mut list = SERVED_CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = list.iter().position(|c| c.pid == pid) {
+            let mut client = list.remove(pos);
+            wipe(unsafe { client.ticket.as_bytes_mut() });
+            client.ticket.clear();
+        }
+    }
+
+    /// Ticket + hashed user no for a game this process started, if it is still running.
+    fn served_credentials(pid: u32) -> Option<(String, String)> {
+        if pid == 0 || !pid_alive(pid) {
+            return None;
+        }
+        let list = SERVED_CLIENTS.lock().ok()?;
+        list.iter().find(|c| c.pid == pid).map(|c| (c.ticket.clone(), c.hashed_user_no.clone()))
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        use winapi::um::winnt::SYNCHRONIZE;
+        let raw = unsafe { OpenProcess(SYNCHRONIZE, FALSE, pid) };
+        if raw.is_null() {
+            return false;
+        }
+        let h = Handle(raw);
+        let state = unsafe { WaitForSingleObject(h.raw(), 0) };
+        state == WAIT_TIMEOUT
+    }
+
+    /// True when a game session (this process or another mabi-patcher) owns the fixed
+    /// SDK pipe name.
+    fn serving_session_active() -> bool {
+        use winapi::um::synchapi::OpenEventW;
+        use winapi::um::winnt::SYNCHRONIZE;
+        let raw = unsafe { OpenEventW(SYNCHRONIZE, FALSE, wide(SERVING_EVENT).as_ptr()) };
+        if raw.is_null() {
+            return false;
+        }
+        let h = Handle(raw);
+        let state = unsafe { WaitForSingleObject(h.raw(), 0) };
+        state == WAIT_OBJECT_0
+    }
 
     impl PipeServer {
         fn start(ticket: &str, hashed_user_no: &str, game: &Handle, sd: &UserOnlySd) -> Result<PipeServer> {
             use winapi::um::namedpipeapi::CreateNamedPipeW;
             use winapi::um::winbase::{
-                FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, PIPE_READMODE_BYTE,
-                PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+                FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_TYPE_BYTE, PIPE_WAIT,
             };
             // Our own handle to the game, owned by the server thread.
             let mut dup: HANDLE = std::ptr::null_mut();
@@ -1423,13 +1860,45 @@ mod win {
             if !stop.valid() {
                 return Err(os_err("CreateEvent", unsafe { GetLastError() }));
             }
+            // The pipe name is fixed, and several server instances may share it
+            // (PIPE_UNLIMITED_INSTANCES, no FILE_FLAG_FIRST_PIPE_INSTANCE):
+            //   - Free: create the server (the normal launch).
+            //   - Stale: an instance left behind by a crashed or closed launcher. It
+            //     must never block a launch; Windows drops the dead one once its owner
+            //     is gone. This is the case that used to fail with "pipe already in use"
+            //     even though nothing was actually running.
+            //   - Locked: a live server answers on the name. If it is a mabi-patcher
+            //     session (this process or another), add an instance: that is how a
+            //     second client gets its own ticket (multiclient). A foreign program's
+            //     live server is refused, with an error that names it.
+            let state = probe_pipe();
+            if state == super::PipeState::Locked {
+                // Multiclient: one server instance serves one client, and each launch needs
+                // its own instance so the new client gets its own ticket. A live server on
+                // the fixed name is fine when it belongs to a mabi-patcher session (this
+                // process or another one); a foreign program's server is still refused.
+                if own_serving_any() || serving_session_active() {
+                    log::info!(
+                        "pipe: a mabi-patcher session already serves this name; adding another instance for the new client"
+                    );
+                } else {
+                    log::warn!("pipe: refusing to join a live server: {}", super::describe_pipe());
+                    return Err(pipe_busy_error());
+                }
+            }
+            if state == super::PipeState::Stale {
+                log::warn!(
+                    "pipe: a stale/abandoned Nexon SDK pipe is present ({}); creating a fresh instance",
+                    super::describe_pipe()
+                );
+            }
             let mut sa = sd.attributes();
             let pipe = Handle(unsafe {
                 CreateNamedPipeW(
                     wide(NEXON_PIPE_NAME).as_ptr(),
-                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                    1,
+                    winapi::um::winbase::PIPE_UNLIMITED_INSTANCES,
                     4096,
                     4096,
                     5000,
@@ -1439,22 +1908,27 @@ mod win {
             if !pipe.valid() {
                 let code = unsafe { GetLastError() };
                 if code == ERROR_ACCESS_DENIED || code == ERROR_PIPE_BUSY {
-                    return Err(anyhow!(
-                        "The Nexon SDK pipe is already in use by another program (is the Nexon Launcher running?). Close it and try again."
-                    ));
+                    return Err(pipe_busy_error());
                 }
                 return Err(os_err("CreateNamedPipe", code));
             }
-            let (raw_pipe, raw_stop) = (pipe.raw() as usize, stop.raw() as usize);
-            let (ticket, hashed_user_no) = (ticket.to_string(), hashed_user_no.to_string());
-            let thread = std::thread::spawn(move || {
-                let mut ticket = ticket;
-                serve(raw_pipe as HANDLE, raw_stop as HANDLE, &game, game_pid, &ticket, &hashed_user_no);
-                // Wipe our copy of the ticket.
-                wipe(unsafe { ticket.as_bytes_mut() });
-                ticket.clear();
+            // Publish "this session owns the fixed pipe name" for other launches.
+            let serving = Handle(unsafe {
+                CreateEventW(std::ptr::null_mut(), TRUE, FALSE, wide(SERVING_EVENT).as_ptr())
             });
-            Ok(PipeServer { pipe, stop, thread: Some(thread) })
+            if !serving.valid() {
+                return Err(os_err("CreateEvent(serving)", unsafe { GetLastError() }));
+            }
+            unsafe { SetEvent(serving.raw()) };
+            OWN_SERVING_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // The server thread serves whichever launched game connects, using the
+            // credentials registered for that PID (see SERVED_CLIENTS).
+            register_served(game_pid, ticket, hashed_user_no);
+            let (raw_pipe, raw_stop) = (pipe.raw() as usize, stop.raw() as usize);
+            let thread = std::thread::spawn(move || {
+                serve(raw_pipe as HANDLE, raw_stop as HANDLE, &game);
+            });
+            Ok(PipeServer { pipe, stop, _serving: serving, game_pid, thread: Some(thread) })
         }
 
         /// Stop serving, wait for the server thread, close the pipe.
@@ -1466,6 +1940,11 @@ mod win {
             if let Some(t) = self.thread.take() {
                 let _ = t.join();
             }
+            unregister_served(self.game_pid);
+            // The shared SERVING_EVENT stays set on purpose: another mabi-patcher process may
+            // already be serving, and only closing every handle (all sessions ending) drops
+            // the named object. The count just tracks this process's live sessions.
+            let _ = OWN_SERVING_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             // `pipe` and `stop` close on drop, after the thread is done with them.
         }
     }
@@ -1518,25 +1997,33 @@ mod win {
         unsafe { WaitForSingleObject(h, 0) == WAIT_OBJECT_0 }
     }
 
-    /// The connected client is the game (by PID) and the game is still running.
-    fn authorized(pipe: HANDLE, game: HANDLE, game_pid: DWORD) -> bool {
+    /// Credentials for the connected client, when it is one of the games this process
+    /// launched (any pipe server instance may serve it).
+    fn client_credentials(pipe: HANDLE) -> Option<(u32, String, String)> {
         let mut pid: u32 = 0;
-        let ok = unsafe { winapi::um::winbase::GetNamedPipeClientProcessId(pipe, &mut pid) } != 0;
-        if !(ok && pid == game_pid && !signalled(game)) {
-            log::warn!("pipe: rejected a client (pid {}) that is not the launched game", pid);
-            return false;
+        if unsafe { winapi::um::winbase::GetNamedPipeClientProcessId(pipe, &mut pid) } == 0 {
+            return None;
         }
-        true
+        match served_credentials(pid) {
+            Some((ticket, hashed_user_no)) => Some((pid, ticket, hashed_user_no)),
+            None => {
+                log::warn!("pipe: rejected a client (pid {}) that is not one of the launched games", pid);
+                None
+            }
+        }
     }
 
-    fn serve(pipe: HANDLE, stop: HANDLE, game: &Handle, game_pid: DWORD, ticket: &str, hashed_user_no: &str) {
+    fn serve(pipe: HANDLE, stop: HANDLE, game: &Handle) {
         use winapi::um::namedpipeapi::{ConnectNamedPipe, DisconnectNamedPipe};
         while !signalled(stop) && !signalled(game.raw()) {
             match overlapped_io(pipe, stop, game.raw(), |ov| unsafe { ConnectNamedPipe(pipe, ov) }) {
                 Io::Done(_) => {
-                    if authorized(pipe, game.raw(), game_pid) {
-                        log::info!("pipe: game connected");
-                        serve_client(pipe, stop, game, game_pid, ticket, hashed_user_no);
+                    if let Some((pid, ticket, hashed_user_no)) = client_credentials(pipe) {
+                        log::info!("pipe: client pid {} connected", pid);
+                        let mut ticket = ticket;
+                        serve_client(pipe, stop, game, &ticket, &hashed_user_no);
+                        wipe(unsafe { ticket.as_bytes_mut() });
+                        ticket.clear();
                     }
                 }
                 Io::Timeout => continue,
@@ -1570,7 +2057,7 @@ mod win {
         true
     }
 
-    fn serve_client(pipe: HANDLE, stop: HANDLE, game: &Handle, game_pid: DWORD, ticket: &str, hashed_user_no: &str) {
+    fn serve_client(pipe: HANDLE, stop: HANDLE, game: &Handle, ticket: &str, hashed_user_no: &str) {
         let game_h = game.raw();
         loop {
             let mut len = [0u8; 4];
@@ -1582,7 +2069,7 @@ mod win {
                 return;
             }
             let mut body = vec![0u8; n as usize];
-            if !transfer(pipe, stop, game_h, &mut body, false) || !authorized(pipe, game_h, game_pid) {
+            if !transfer(pipe, stop, game_h, &mut body, false) {
                 return;
             }
             let (mut resp, close) = pipe_response(&body, ticket, hashed_user_no);
@@ -1760,11 +2247,19 @@ mod tests {
     fn env_block_sets_and_replaces_key() {
         let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
         let vars = vec![(w("Path"), w(r"C:\x")), (w("mabi_patcher_ticket_map"), w("old")), (w("=C:"), w(r"C:\"))];
-        let block = env_block_with(vars, TICKET_MAP_ENV, "NEW");
+        let block = env_block_with_pairs(vars, &[(TICKET_MAP_ENV, "NEW")]);
         let text = String::from_utf16(&block).unwrap();
         assert!(text.ends_with("\0\0"));
         let entries: Vec<&str> = text.trim_end_matches('\0').split('\0').collect();
         assert_eq!(entries, [r"=C:=C:\", "MABI_PATCHER_TICKET_MAP=NEW", r"Path=C:\x"]);
+    }
+
+    #[test]
+    fn ticket_file_arg_round_trip() {
+        let p = params_with_ticket_file_arg("/P:abc /L:en", r"C:\Users\A B\ticket.bin");
+        assert_eq!(p, "/P:abc /L:en --mabi-ticket-file \"C:\\Users\\A B\\ticket.bin\"");
+        assert!(p.contains("--mabi-ticket-file"));
+        assert_eq!(params_with_ticket_file_arg("", r"C:\t.bin"), "--mabi-ticket-file \"C:\\t.bin\"");
     }
 
     #[test]

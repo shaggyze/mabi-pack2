@@ -90,12 +90,44 @@ The MabiPatcher website open in the Browser tab.
 
 ![Mod catalog with a version picker per mod](docs/screenshots/browser-mods.png)
 ![Loading screen while a region scene loads](docs/screenshots/browser-loading-screen.png)
-![Asset Preview: Dunbarton scene with the prop editor and the city hall model](docs/screenshots/browser-asset-preview-cityhall.png)
-![Asset Preview: scene music player and the bank model](docs/screenshots/browser-asset-preview-scene-sound.png)
+![XML Editor](docs/screenshots/browser-xml-editor.png)
 ![3D Renderer: Nao animation on a stage](docs/screenshots/browser-3d-renderer.png)
 ![Database: 42,212 item records with filters](docs/screenshots/browser-database.png)
-![XML Editor](docs/screenshots/browser-xml-editor.png)
+![Asset Preview: Dunbarton scene with the prop editor and the city hall model](docs/screenshots/browser-asset-preview-cityhall.png)
+![Asset Preview: scene music player and the bank model](docs/screenshots/browser-asset-preview-scene-sound.png)
+- [Avon](https://shaggyze.website/files/avon-autowalk-new-route.gif), [Bangor](https://shaggyze.website/files/bangor-autowalk.gif), [Belvast](https://shaggyze.website/files/belvast-autowalk.gif), [Calida Exploration Camp](https://shaggyze.website/files/calida-autowalk.gif), [Cobh](https://shaggyze.website/files/cobh-autowalk.gif), [Cor](https://shaggyze.website/files/cor-autowalk.gif), [Dunbarton](https://shaggyze.website/files/dunbarton-autowalk-3acb6a66ab3d.gif), [Emain Macha](https://shaggyze.website/files/emain-macha-autowalk.gif), [Filia](https://shaggyze.website/files/filia-autowalk-4b614ea2c644.gif), [Port Ceann](https://shaggyze.website/files/port-ceann-autowalk.gif), [Qilla Base Camp](https://shaggyze.website/files/qilla-autowalk.gif), [Taillteann](https://shaggyze.website/files/taillteann-autowalk.gif), [Tara town](https://shaggyze.website/files/tara-autowalk.gif?v=aa28a9766276), [Tara castle grounds](https://shaggyze.website/files/tara-castle-grounds-autowalk.gif), [Tara castle interiors](https://shaggyze.website/files/tara-castle-interiors-autowalk.gif), [Tir Chonaill, terrain and dock](https://shaggyze.website/files/tir-chonaill-autowalk-bf060362e6af.gif), [Tir Chonaill, bridge and water](https://shaggyze.website/files/tir-chonaill-autowalk-bf060362e6af.gif), [Tir Chonaill, water and smoke](https://shaggyze.website/files/tir-chonaill-autowalk-bf060362e6af.gif), [Tir Chonaill, atmosphere](https://shaggyze.website/files/tir-chonaill-autowalk-bf060362e6af.gif), [Tir Chonaill chimney autoair](https://shaggyze.website/files/tir-chonaill-chimney-autoair.gif), [Vales town](https://shaggyze.website/files/vales-autowalk-bf95b09dfa1c.gif), [Vales Mana Tunnel](https://shaggyze.website/files/vales-mana-tunnel-loop.gif)
+- [Nao healing animation](https://shaggyze.website/mabipatcher/recordings/496480a4111bb319a4a50507fb58c7c1/Nao_ani_healing-animation.gif)
 
+## Install
+
+Every download comes from the site folder: **<https://shaggyze.website/mabipatcher>**.
+
+**Windows** (paste into cmd: portable per-user install under `%LOCALAPPDATA%\Programs\mabi-patcher`, Start Menu + Desktop shortcuts, no admin prompt):
+
+```bat
+curl.exe -L --create-dirs -o "%LOCALAPPDATA%\Programs\mabi-patcher\mabi-patcher.exe" https://shaggyze.website/mabipatcher/mabi-patcher.exe
+start "" "%LOCALAPPDATA%\Programs\mabi-patcher\mabi-patcher.exe"
+```
+
+**Windows with Git Bash, and Linux/macOS**: one shell script does the same, adds the launcher, and installs `Auryn.exe` beside mabi-patcher when the site folder or your Patreon package provides it:
+
+```sh
+curl -fsSL https://shaggyze.website/mabipatcher/install.sh | bash
+```
+
+The script is [`scripts/install.sh`](scripts/install.sh) and can be pasted straight into a shell too. Options are environment variables, so they survive the one-liner:
+
+| variable | effect |
+|---|---|
+| `MABI_PATCHER_BASE_URL=<url>` | use another mirror of the site folder |
+| `MABI_PATCHER_DIR=<folder>` | install folder |
+| `MABI_PATCHER_BIN=<folder>` | Linux/macOS: where the launcher symlink goes (default `~/.local/bin`) |
+| `MABI_PATCHER_NO_DESKTOP=1` | skip the desktop entry / shortcuts |
+| `MABI_PATCHER_LAUNCH=1` | start the app after installing |
+| `MABI_AURYN_PATH=<file>` | install this `Auryn.exe` (Patreon package) |
+| `MABI_AURYN_URL=<url>` | download `Auryn.exe` from a link you are allowed to use |
+
+Auryn Client Patches is a community mod on the site behind a Patreon role, so it has no anonymous download; the installer places it when you hand it the file or link, and otherwise points at mabi-patcher > Mods > Community Mods.
 ## Download and build
 
 Each [release](https://github.com/shaggyze/mabi-pack2/releases/latest) carries `mabi-patcher.exe` (portable desktop app and CLI), the NSIS and MSI installers and `mabi-pack2_batches.zip`. The newest exe is always at <https://github.com/shaggyze/mabi-pack2/releases/latest/download/mabi-patcher.exe>.

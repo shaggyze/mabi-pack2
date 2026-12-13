@@ -10,6 +10,7 @@ pub mod keystore;
 pub mod launch;
 pub mod news;
 pub mod patch;
+pub mod paths;
 pub mod profile;
 pub mod signature;
 

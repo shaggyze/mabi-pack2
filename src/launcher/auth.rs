@@ -131,6 +131,14 @@ pub struct NexonSession {
     /// `profile::save_session`; carried through the Linux→Wine session file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refreshed_expires_in: Option<i32>,
+    /// Pre-fetched launch passport/args (populated on Linux before Wine hand-off
+    /// so the Windows child doesn't need to make HTTPS requests inside Wine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_launch_passport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_launch_args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_launch_patch_available: Option<bool>,
 }
 
 impl NexonSession {
@@ -422,19 +430,28 @@ pub fn refresh_with_expiry(session: &mut NexonSession) -> Result<i32> {
 }
 
 fn refresh_inner(session: &mut NexonSession) -> Result<i32> {
-    if session.tpa {
-        return Err(AuthError::SessionExpired(
-            "Browser (Google/SSO) sessions can't be refreshed — use the browser login again.".into(),
-        )
-        .into());
-    }
     if session.session_token.is_empty() {
+        if session.tpa {
+            return Err(AuthError::SessionExpired(
+                "Browser (Google/SSO) sessions can't be refreshed — use the browser login again.".into(),
+            )
+            .into());
+        }
         return Err(AuthError::SessionExpired("no NxLSession stored".into()).into());
     }
     // Refresh with the session's own device id (per-profile), falling back to the
     // legacy machine-only id so older stored sessions keep working.
     let dev = if session.device_id.is_empty() { device_id("") } else { session.device_id.clone() };
-    let fresh = autologin_with(&session.session_token, &dev)?;
+    let fresh = match autologin_with(&session.session_token, &dev) {
+        Ok(f) => f,
+        Err(_) if session.tpa => {
+            return Err(AuthError::SessionExpired(
+                "Browser (Google/SSO) sessions can't be refreshed — use the browser login again.".into(),
+            )
+            .into());
+        }
+        Err(e) => return Err(e),
+    };
     // Overwrite only what autologin returned; NxGUN, id_token etc. survive.
     session.merge_from(&fresh.session);
     session.device_id = dev;
@@ -677,31 +694,113 @@ pub fn session_from_browser_cookies(
     Ok(None)
 }
 
-/// The official Nexon Launcher's cookie store (`%APPDATA%\NexonLauncher\Network\Cookies`).
+/// Every place a Nexon Launcher build may keep its Chromium cookie store.
+///
+/// The launcher has moved this file between `%APPDATA%` and `%LOCALAPPDATA%` and
+/// between `NexonLauncher` and `Nexon Launcher`, and a machine can easily carry a
+/// stale copy next to the live one, so every known spot is checked. Only files
+/// that actually exist are returned.
+pub fn nexon_launcher_cookie_dbs() -> Vec<std::path::PathBuf> {
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    let known: [(&str, &[&str]); 6] = [
+        ("APPDATA", &["NexonLauncher", "Network", "Cookies"]),
+        ("APPDATA", &["Nexon Launcher", "Network", "Cookies"]),
+        ("LOCALAPPDATA", &["NexonLauncher", "Network", "Cookies"]),
+        ("LOCALAPPDATA", &["Nexon Launcher", "Network", "Cookies"]),
+        ("APPDATA", &["NexonLauncher", "Cookies"]),
+        ("LOCALAPPDATA", &["NexonLauncher", "Cookies"]),
+    ];
+    for (var, parts) in known {
+        let Some(base) = std::env::var_os(var) else { continue };
+        let mut candidate = std::path::PathBuf::from(base);
+        for part in parts {
+            candidate.push(part);
+        }
+        if candidate.is_file() && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+/// The official Nexon Launcher's live cookie store. The launcher rewrites the file
+/// on every sign-in, so the most recently written candidate is the one it is using.
 pub fn nexon_launcher_cookie_db() -> Option<std::path::PathBuf> {
-    std::env::var_os("APPDATA")
-        .map(|a| std::path::PathBuf::from(a).join("NexonLauncher").join("Network").join("Cookies"))
+    nexon_launcher_cookie_dbs()
+        .into_iter()
+        .max_by_key(|p| crate::launcher::import_guard::file_mtime(p))
 }
 
 /// Import session tokens from the official Nexon Launcher's cookie store.
 /// `device_id` is stamped on the session (the target profile's id; `device_id("")`
 /// for the legacy machine-only id).
 pub fn import_from_nexon_launcher(device_id: &str) -> Result<NexonSession> {
-    let db = nexon_launcher_cookie_db().ok_or_else(|| anyhow!("APPDATA not set"))?;
-    if !db.exists() {
-        return Err(anyhow!("Nexon Launcher not installed or not found"));
+    let mut candidates = nexon_launcher_cookie_dbs();
+    if candidates.is_empty() {
+        return Err(anyhow!(
+            "The Nexon Launcher's cookie store was not found. Start the Nexon Launcher and sign in once (it creates the file), then import again."
+        ));
     }
-    let map = read_cookie_db(&db, None)?;
-    match session_from_browser_cookies(&map, device_id)? {
-        Some(mut s) => {
-            // The official launcher's session is a launcher session, so autologin works.
-            s.tpa = false;
-            Ok(s)
+    // Newest first: that is the store the running launcher is writing to. An older
+    // copy may still hold a session Nexon has revoked, so a dead candidate falls
+    // through to the next one instead of failing the whole import.
+    candidates.sort_by_key(|p| std::cmp::Reverse(crate::launcher::import_guard::file_mtime(p)));
+    let mut saw_session_cookie = false;
+    let mut last_error: Option<String> = None;
+    for db in candidates {
+        let map = match read_cookie_db(&db, None) {
+            Ok(map) => map,
+            Err(e) => {
+                log::warn!("[Launcher] Could not read Nexon Launcher cookie store {}: {}", db.display(), e);
+                last_error = Some(e.to_string());
+                continue;
+            }
+        };
+        if map.get("NxLSession").map(|v| !v.is_empty()).unwrap_or(false) {
+            saw_session_cookie = true;
         }
-        None => Err(anyhow!(
-            "The Nexon Launcher is logged out (its cookie store has {}). Log in to the Nexon Launcher, then import again.",
-            if map.contains_key("NxLSession") { "NxLSession but no AToken" } else { "no NxLSession" }
-        )),
+        match session_from_browser_cookies(&map, device_id) {
+            Ok(Some(mut s)) => {
+                // The official launcher's session is a launcher session, so autologin works.
+                s.tpa = false;
+                return Ok(s);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("[Launcher] Nexon Launcher cookies in {} were rejected: {}", db.display(), e);
+                last_error = Some(e.to_string());
+            }
+        }
+        // Signed in, but the store only kept NxLSession with no AToken yet (the
+        // launcher mints those lazily). Mint them the same way a stored autologin
+        // token does instead of telling the user to log in again.
+        let Some(nxl) = map.get("NxLSession").filter(|v| !v.is_empty()).cloned() else { continue };
+        match autologin_with(&nxl, device_id) {
+            Ok(result) => {
+                let mut s = result.session;
+                s.tpa = false;
+                if s.session_token.is_empty() {
+                    s.session_token = nxl;
+                }
+                return Ok(s);
+            }
+            Err(e) => {
+                log::warn!("[Launcher] Nexon Launcher session in {} could not be refreshed: {}", db.display(), e);
+                last_error = Some(e.to_string());
+            }
+        }
+    }
+    let detail = last_error.map(|e| format!(" (last error: {})", e)).unwrap_or_default();
+    if saw_session_cookie {
+        Err(anyhow!(
+            "The Nexon Launcher's stored session was rejected by Nexon. Sign in to the Nexon Launcher again, then import again.{}",
+            detail
+        ))
+    } else {
+        Err(anyhow!(
+            "The Nexon Launcher is logged out (its cookie store has no NxLSession). Sign in to the Nexon Launcher, then import again.{}",
+            detail
+        ))
     }
 }
 

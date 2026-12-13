@@ -40,7 +40,7 @@ export function setupCommunityMods(t:Translate,log:(message:string,level:'info'|
         try{render(await action());}catch(error){const text=t('community_failed',[String(error)]);
             // Keep a confirmed connection visible above a sync error.
             setStatus(connected?`${connected} · ${text}`:text,'error');
-            // The 5-minute refresh repeats the same failure; log it once.
+            // A repeated sync would log the same failure; log it once.
             if(text!==lastError)log(text,'warn');lastError=text;lastOk='';}
         finally{busy=false;controls.forEach(b=>b.disabled=false);input.disabled=false;}
     }
@@ -86,9 +86,10 @@ export function setupCommunityMods(t:Translate,log:(message:string,level:'info'|
     // Buttons share one row; a flex column card would stretch each to full width.
     const actions=document.createElement('div');actions.className='form-actions';actions.append(connect,refresh,disconnect);
     section.append(summary,help,link,label,actions,status,list);parent.append(section);
+    // Sync runs once here on startup (awaited before any auto game-launch) and
+    // otherwise only when the user clicks Refresh. No periodic polling: a repeated
+    // sync re-downloaded every subscribed package each cycle. The native backend
+    // serializes all connection/sync operations and validates every package.
     const first=run(sync);
-    // Only explicit subscriptions update; the native backend serializes all
-    // connection and sync operations and validates every downloaded package.
-    window.setInterval(()=>void run(sync),5*60*1000);
     return first;
 }

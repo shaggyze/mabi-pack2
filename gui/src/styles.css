@@ -25,6 +25,7 @@
   font-size: 14px;
   color: var(--text-primary);
   background-color: var(--bg-deep);
+  color-scheme: dark;
 }
 
 /* Nature & Color Themes (Sky Dark is default) */
@@ -509,16 +510,19 @@ input[type="text"], input[type="number"], input[type="search"], input[type="pass
 input:not([type]), select, textarea {
   width: 100%;
   background: var(--bg-input);
+  background-color: var(--bg-input);
   border: 1px solid var(--border-glass);
   border-radius: 6px;
   padding: 10px 12px;
-  color: var(--text-primary);
+  color: var(--text-input, var(--text-primary));
+  -webkit-appearance: none;
+  appearance: none;
   box-sizing: border-box;
 }
 
 select option {
   background-color: var(--bg-input);
-  color: var(--text-primary);
+  color: var(--text-input, var(--text-primary));
 }
 
 input:focus, select:focus { border-color: var(--accent-blue); outline: none; box-shadow: 0 0 10px color-mix(in srgb, var(--accent-cyan) 20%, transparent); }
@@ -862,7 +866,7 @@ details.mod-item > summary::-webkit-details-marker { margin-right: 4px; }
 .mods-actions { display: flex; gap: 8px; }
 
 /* Mods tab */
-.mods-panel { display: flex; flex-direction: column; gap: 14px; max-width: 980px; height: 100%; }
+.mods-panel { display: flex; flex-direction: column; gap: 14px; width: 100%; height: 100%; }
 .mods-panel > .card { display: flex; flex-direction: column; min-height: 0; flex: 1; }
 .mods-panel .card-header { display: flex; align-items: center; gap: 8px; }
 .mods-panel .mods-list { max-height: none; flex: 1; min-height: 160px; }
@@ -983,7 +987,7 @@ details.mod-item > summary::-webkit-details-marker { margin-right: 4px; }
 .job-log { font-size: 11px; opacity: .5; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Features editor */
-.features-panel { display: flex; flex-direction: column; gap: 14px; max-width: 720px; }
+.features-panel { display: flex; flex-direction: column; gap: 14px; width: 100%; }
 .features-server-list { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 .features-server-row { display: flex; gap: 8px; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,.06); }
 .features-server-row span { opacity: .6; min-width: 60px; }

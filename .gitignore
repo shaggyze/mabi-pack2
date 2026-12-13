@@ -11,6 +11,7 @@
 *.exe
 *.msi
 *.pdb
+.build-temp*
 
 # Files the exe writes next to itself
 *.log
@@ -22,6 +23,7 @@ output.csv
 # Local agent and editor files
 CLAUDE.md
 GEMINI.md
+HANDOFF.md
 .claude/
 .gemini/
 .agents/
@@ -35,6 +37,8 @@ GEMINI.md
 skills-lock.json
 
 # Scratch
+.check-*
+.test-temp*
 *.bak*
 *_bak
 __pycache__/

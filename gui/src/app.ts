@@ -12,7 +12,7 @@ import type { AssetHost } from "./preview3d/worldData";
 
 interface JobEntry {
     id: number;
-    type: "extract" | "pack" | "differ" | "merge" | "apply-mod" | "patch";
+    type: "extract" | "pack" | "differ" | "merge" | "apply-mod" | "patch" | "mod-sync";
     input: string;
     output: string;
     key?: string;
@@ -109,6 +109,7 @@ interface Config {
     app_auto_update: boolean;
     mods_auto_update: boolean;
     launcher_auto_launch: boolean;
+    launcher_auto_launch_all: boolean;
     launcher_minimize_on_launch: boolean;
     auto_convert_features: boolean;
     auto_convert_pmg: boolean;
@@ -279,6 +280,11 @@ const DEFAULT_MOD_CATALOG_URL = "https://shaggyze.website/mabipatcher/mods";
 /** The website's versioned catalog (JSON): mods with every revision. */
 const SITE_MOD_CATALOG_API = "https://shaggyze.website/api/mods/catalog";
 const SITE_HOME = "https://shaggyze.website/mabipatcher/";
+/**
+ * Nexon's sign-in page, opened in the app's own browser tab by the in-app login flow.
+ * Same parameters the isolated login window used: launcher return_url, autologin off.
+ */
+const NEXON_LOGIN_URL = "https://www.nexon.com/account/en/login?autologin=false&return_url=https%3A%2F%2Fnxl.nxfs.nexon.com%2F";
 
 /** Signed-in website account (subset of `/api/auth/me`). */
 interface SiteAccount { username: string; displayName?: string; }
@@ -314,6 +320,7 @@ class App {
         app_auto_update: false,
         mods_auto_update: false,
         launcher_auto_launch: false,
+        launcher_auto_launch_all: false,
         launcher_minimize_on_launch: false,
         auto_convert_features: false,
         auto_convert_pmg: false,
@@ -645,19 +652,21 @@ class App {
             }
         }
 
-        const isAdmin: boolean = await invoke("is_ran_as_admin");
-        if (this.config.patcher_run_elevated && !isAdmin) {
-            await invoke("request_elevation");
-            return;
-        }
-        if (!this.config.suppress_admin_warning) {
-            if (!isAdmin) {
-                const confirmed = await ask(this.t("adminReq"), { title: this.t("adminTitle"), kind: "warning" });
-                if (confirmed) {
-                    await invoke("request_elevation");
-                } else {
-                    this.config.suppress_admin_warning = true;
-                    await this.saveConfig();
+        if (navigator.platform.toLowerCase().includes("win")) {
+            const isAdmin: boolean = await invoke("is_ran_as_admin");
+            if (this.config.patcher_run_elevated && !isAdmin) {
+                await invoke("request_elevation");
+                return;
+            }
+            if (!this.config.suppress_admin_warning) {
+                if (!isAdmin) {
+                    const confirmed = await ask(this.t("adminReq"), { title: this.t("adminTitle"), kind: "warning" });
+                    if (confirmed) {
+                        await invoke("request_elevation");
+                    } else {
+                        this.config.suppress_admin_warning = true;
+                        await this.saveConfig();
+                    }
                 }
             }
         }
@@ -703,7 +712,7 @@ class App {
         }
         await this.profilesReady;
         this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_autolaunch")}`, "info");
-        await this.launcherDoLaunch();
+        await (this.config.launcher_auto_launch_all ? this.launcherDoLaunchAll() : this.launcherDoLaunch());
     }
 
     /** Startup mods step: when signed in to the website, install the account's
@@ -712,10 +721,15 @@ class App {
      *  recorded at install. */
     private async startupModsUpdate() {
         try {
+            window.clearTimeout(this.applyModsTimer);
+            this.applyModsTimer = undefined;
             await this.refreshSiteAccount();
-            if (this.siteAccount) await this.syncSiteSelections();
+            const synced = this.siteAccount ? await this.syncSiteSelections(true) : 0;
             const installed = await invoke("installed_web_mods_info") as { id: number; format: string; version: string | null }[];
-            if (installed.length === 0) return;
+            if (installed.length === 0) {
+                if (synced > 0) this.scheduleApplyMods();
+                return;
+            }
             const catalog = new Map((await this.loadWebModCatalog()).map(m => [m.id, m]));
             const stale = installed.flatMap(i => {
                 const m = catalog.get(i.id);
@@ -724,19 +738,22 @@ class App {
                 return m.revision !== i.version ? [{ mod: m, format: i.format }] : [];
             });
             if (stale.length === 0) {
+                if (synced > 0) this.scheduleApplyMods();
                 this.log(this.t("log_mods_autoupdate_skip"), "info");
                 return;
             }
             this.log(this.t("log_mods_autoupdate_updating", [String(stale.length)]), "info");
             let updated = 0;
-            for (const { mod, format } of stale) {
+            await this.runModSyncPool("Mod Update", stale, ({ mod }) => mod.name, async ({ mod, format }) => {
                 try {
-                    await this.installWebMod(mod, format, mod.revision ?? null, false);
+                    await this.installWebMod(mod, format, mod.revision ?? null, false, false, false);
                     updated++;
                 } catch (e) {
                     this.log(this.t("log_mods_install_failed", [String(e)]), "error");
                 }
-            }
+            });
+            this.renderUotiaraStatus();
+            if (synced + updated > 0) this.scheduleApplyMods();
             this.log(this.t("log_mods_autoupdate_done", [String(updated), String(stale.length)]), updated === stale.length ? "success" : "warn");
             await this.refreshInstalledWebMods();
         } catch (e) {
@@ -964,6 +981,7 @@ class App {
             { id: "settings-app-auto-update", prop: "app_auto_update" },
             { id: "settings-mods-auto-update", prop: "mods_auto_update" },
             { id: "settings-launcher-auto-launch", prop: "launcher_auto_launch" },
+            { id: "settings-launcher-auto-launch-all", prop: "launcher_auto_launch_all" },
             { id: "settings-launcher-minimize-on-launch", prop: "launcher_minimize_on_launch" },
             { id: "settings-auto-features", prop: "auto_convert_features" },
             { id: "settings-auto-pmg", prop: "auto_convert_pmg" },
@@ -984,6 +1002,7 @@ class App {
             const el = document.getElementById(t.id) as HTMLInputElement;
             if (el) el.checked = (this.config as any)[t.prop];
         });
+        document.getElementById("settings-launcher-auto-launch-all-wrap")?.classList.toggle("hidden", !this.config.launcher_auto_launch);
 
         const audioEl = document.getElementById("audio-elem") as HTMLAudioElement | null;
         if (audioEl) audioEl.loop = this.config.audio_loop ?? false;
@@ -1635,6 +1654,7 @@ class App {
             if (preLaunchEl) preLaunchEl.value = h.before_launch ?? "";
             if (postLaunchEl) postLaunchEl.value = h.after_launch ?? "";
             if (ignoreListEl) ignoreListEl.value = this.sharedConfig.ignore.join("\n");
+            this.revalidateAllHooks();
         });
 
         autoUpdateChk?.addEventListener("change", () => { this.config.patcher_auto_update = autoUpdateChk.checked; this.saveConfig(); });
@@ -1664,6 +1684,11 @@ class App {
         postPatchEl?.addEventListener("blur", () => { this.sharedConfig.hooks.after_patch = postPatchEl.value.trim(); this.saveSharedConfig(); });
         preLaunchEl?.addEventListener("blur", () => { this.sharedConfig.hooks.before_launch = preLaunchEl.value.trim(); this.saveSharedConfig(); });
         postLaunchEl?.addEventListener("blur", () => { this.sharedConfig.hooks.after_launch = postLaunchEl.value.trim(); this.saveSharedConfig(); });
+        // Hook validation: green when the command resolves, orange when it will not run.
+        this.setupHookValidation(prePatchEl, "hook-status-pre-patch");
+        this.setupHookValidation(postPatchEl, "hook-status-post-patch");
+        this.setupHookValidation(preLaunchEl, "hook-status-pre-launch");
+        this.setupHookValidation(postLaunchEl, "hook-status-post-launch");
         ignoreListEl?.addEventListener("blur", () => {
             this.sharedConfig.ignore = ignoreListEl.value.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
             this.saveSharedConfig();
@@ -1987,6 +2012,69 @@ class App {
         this.addActivity(error ? this.t("activity_patch_failed", [error]) : this.t("activity_patch_done", [msg ?? this.t("jobs_completed")]));
         if (this.patchJob === job) this.patchJob = null;
         this.updateProgress(0, "");
+    }
+
+    /** Enqueues up to 12 concurrent mod-sync worker jobs in the Jobs tab and runs `fn` over `items`. */
+    private async runModSyncPool<T>(
+        label: string,
+        items: T[],
+        nameOf: (item: T) => string,
+        fn: (item: T) => Promise<void>,
+        shouldStop?: () => boolean,
+    ): Promise<void> {
+        if (items.length === 0) return;
+        const nWorkers = Math.min(12, items.length);
+        const workerJobs: JobEntry[] = [];
+        for (let w = 0; w < nWorkers; w++) {
+            const job: JobEntry = {
+                id: Date.now() + Math.floor(Math.random() * 100000) + w,
+                type: "mod-sync",
+                input: `${label} #${w + 1}`,
+                output: "",
+                status: "running",
+                progress: 0,
+                log: "",
+            };
+            this.jobs.push(job);
+            this.renderJob(job);
+            const row = document.getElementById(`job-${job.id}`);
+            if (row) {
+                row.className = "job-row running";
+                row.querySelector(`[data-job-run="${job.id}"]`)?.remove();
+            }
+            this.updateJobUI(job, "running", 0, this.t("patcher_starting"));
+            workerJobs.push(job);
+        }
+        document.getElementById("jobs-empty-msg")?.classList.add("hidden");
+        const badge = document.getElementById("jobs-count-badge");
+        if (badge) badge.textContent = `(${this.jobs.length})`;
+
+        let nextIdx = 0;
+        let finished = 0;
+        const workers = workerJobs.map(async (job) => {
+            try {
+                while (nextIdx < items.length && !(shouldStop && shouldStop())) {
+                    const idx = nextIdx++;
+                    const item = items[idx];
+                    const itemName = nameOf(item);
+                    const pct = Math.round((finished / items.length) * 100);
+                    this.updateJobUI(job, "running", pct, `${finished + 1}/${items.length}: ${itemName}`);
+                    this.renderUotiaraStatus(`${finished + 1}/${items.length} (${itemName})`, finished, items.length);
+                    await fn(item);
+                    finished++;
+                }
+                job.status = "done";
+                this.updateJobUI(job, "done", 100, this.t("jobs_completed"));
+                const row = document.getElementById(`job-${job.id}`);
+                if (row) row.className = "job-row done";
+            } catch (e) {
+                job.status = "error";
+                this.updateJobUI(job, "error", job.progress, String(e));
+                const row = document.getElementById(`job-${job.id}`);
+                if (row) row.className = "job-row error";
+            }
+        });
+        await Promise.all(workers);
     }
 
     /** Clear the busy state only if `token`'s run is the one that set it. */
@@ -2652,10 +2740,13 @@ class App {
 
     /** Install every account pick that is missing here or on another revision,
      *  and tick it in the uotiara installer. */
-    private async syncSiteSelections() {
-        if (!this.siteAccount || this.siteSyncing) return;
+    private async syncSiteSelections(deferApply = false): Promise<number> {
+        if (!this.siteAccount || this.siteSyncing) return 0;
         this.siteSyncing = true;
         this.renderSiteAccount();
+        window.clearTimeout(this.applyModsTimer);
+        this.applyModsTimer = undefined;
+        let done = 0;
         try {
             if (!this.webModCatalog) await this.loadWebModCatalog();
             await this.refreshInstalledWebMods();
@@ -2666,16 +2757,21 @@ class App {
                 return this.webModsInstalled.has(m.id) && this.webModRevisions.get(m.id) === rev ? [] : [{ m, rev }];
             });
             const format = (document.getElementById("mods-format") as HTMLSelectElement | null)?.value === "pack" ? "pack" : "it";
-            let done = 0;
-            for (const { m, rev } of todo) {
-                this.renderUotiaraStatus(this.t("mods_account_syncing", [String(done + 1), String(todo.length)]));
+            const installedIds: number[] = [];
+            await this.runModSyncPool("Account Sync", todo, ({ m }) => m.name, async ({ m, rev }) => {
                 try {
-                    await this.installWebMod(m, format, rev, false);
+                    await this.installWebMod(m, format, rev, false, false, false);
+                    installedIds.push(m.id);
                     done++;
                 } catch (e) {
                     this.log(this.t("log_mods_install_failed", [String(e)]), "error");
                 }
+            });
+            if (installedIds.length > 0 && this.config.uotiara_sync && this.uotiara?.install) {
+                try { await invoke("set_uotiara_mods_installed", { ids: installedIds, installed: true }); }
+                catch (e) { this.log(this.t("log_uotiara_write_failed", [String(e)]), "warn"); }
             }
+            if (!deferApply && done > 0) this.scheduleApplyMods();
             this.log(this.t("log_site_sync_done", [String(done), String(todo.length)]), done === todo.length ? "info" : "warn");
         } catch (e) {
             this.log(this.t("log_site_selections_failed", [String(e)]), "warn");
@@ -2684,11 +2780,12 @@ class App {
             this.renderUotiaraStatus();
             this.renderSiteAccount();
         }
+        return done;
     }
 
     /** Build one website mod at `revision` (null = latest) into mods/web/, record
      *  it, tick it in uotiara and, when `select`, save it as an account pick. */
-    private async installWebMod(m: WebMod, format: string, revision: string | null, select = true): Promise<string> {
+    private async installWebMod(m: WebMod, format: string, revision: string | null, select = true, apply = true, mirror = true): Promise<string> {
         const rev = revision ?? m.revision ?? null;
         const v = m.versions?.find(x => x.id === rev);
         // Without a website account the exe builds the revision from GitHub.
@@ -2699,8 +2796,8 @@ class App {
         this.webModsInstalled.add(m.id);
         this.webModRevisions.set(m.id, rev);
         this.log(this.t("log_mods_web_installed", [m.name, saved]), "info");
-        this.scheduleApplyMods();
-        await this.mirrorToUotiara(m.id, true);
+        if (apply) this.scheduleApplyMods();
+        if (mirror) await this.mirrorToUotiara(m.id, true);
         if (select && this.siteAccount && rev && this.siteSelections[String(m.id)] !== rev) {
             this.siteSelections[String(m.id)] = rev;
             await this.saveSiteSelections();
@@ -2725,69 +2822,93 @@ class App {
         const missing = inst.mods.filter(m => m.installed && !!byId.get(m.id)?.revision && !this.webModsInstalled.has(m.id));
         if (missing.length === 0) return;
         this.uotiaraSyncing = true;
+        window.clearTimeout(this.applyModsTimer);
+        this.applyModsTimer = undefined;
         const format = (document.getElementById("mods-format") as HTMLSelectElement | null)?.value === "pack" ? "pack" : "it";
         let done = 0, failed = 0, lastError = "";
+        let abortBatch = false;
         try {
-            for (const m of missing) {
-                this.renderUotiaraStatus(this.t("mods_uotiara_syncing", [String(done + failed + 1), String(missing.length)]));
-                const w = byId.get(m.id)!;
-                try {
-                    // An account pick keeps its revision; otherwise the latest. The
-                    // account picks are saved once after the loop, not per mod.
-                    let rev = this.siteSelections[String(w.id)] ?? w.revision ?? null;
-                    try { await this.installWebMod(w, format, rev, false); }
-                    catch (e) {
-                        const text = String(e);
-                        if (/HTTP 4\d\d/.test(text)) {
-                            // A saved pick the site no longer offers: use the latest.
-                            if (!text.includes("available version") || !w.revision || rev === w.revision) throw e;
-                            rev = w.revision;
-                        } else {
-                            // One retry after a pause: long batches hit server timeouts.
-                            await new Promise(r => setTimeout(r, 3000));
+            await this.runModSyncPool(
+                "UOTiara Sync",
+                missing,
+                (m) => byId.get(m.id)!.name,
+                async (m) => {
+                    const w = byId.get(m.id)!;
+                    try {
+                        // An account pick keeps its revision; otherwise the latest. The
+                        // account picks are saved once after the loop, not per mod.
+                        let rev = this.siteSelections[String(w.id)] ?? w.revision ?? null;
+                        try { await this.installWebMod(w, format, rev, false, false, false); }
+                        catch (e) {
+                            const text = String(e);
+                            if (/HTTP 4\d\d/.test(text)) {
+                                // A saved pick the site no longer offers: use the latest.
+                                if (!text.includes("available version") || !w.revision || rev === w.revision) throw e;
+                                rev = w.revision;
+                            } else {
+                                // One retry after a pause: long batches hit server timeouts.
+                                await new Promise(r => setTimeout(r, 3000));
+                            }
+                            await this.installWebMod(w, format, rev, false, false, false);
                         }
-                        await this.installWebMod(w, format, rev, false);
+                        if (this.siteAccount && rev) this.siteSelections[String(w.id)] = rev;
+                        done++;
+                    } catch (e) {
+                        failed++;
+                        lastError = String(e);
+                        this.log(this.t("log_uotiara_mod_failed", [w.name, lastError]), "warn");
+                        // The site refusing every package (login required, offline): stop.
+                        if (done === 0 && failed >= 3) abortBatch = true;
                     }
-                    if (this.siteAccount && rev) this.siteSelections[String(w.id)] = rev;
-                    done++;
-                } catch (e) {
-                    failed++;
-                    lastError = String(e);
-                    this.log(this.t("log_uotiara_mod_failed", [w.name, lastError]), "warn");
-                    // The site refusing every package (login required, offline): stop.
-                    if (done === 0 && failed >= 3) break;
-                }
-            }
+                },
+                () => abortBatch,
+            );
         } finally {
             this.uotiaraSyncing = false;
         }
-        if (done > 0) await this.saveSiteSelections();
+        if (done > 0) {
+            this.scheduleApplyMods();
+            await this.saveSiteSelections();
+        }
         this.log(this.t("log_uotiara_synced", [String(done), String(missing.length)]), failed ? "warn" : "info");
         this.renderUotiaraStatus();
         if (this.modBrowserMode === 'remote') this.renderRemoteMods();
     }
 
     /** One status line under the catalog URL: installed uotiara version, latest, mods ticked. */
-    private renderUotiaraStatus(progress?: string) {
+    private renderUotiaraStatus(progress?: string, doneCount?: number, totalCount?: number) {
         const chk = document.getElementById("mods-uotiara-sync") as HTMLInputElement | null;
         if (chk) chk.checked = this.config.uotiara_sync !== false;
         const el = document.getElementById("mods-uotiara-status");
         if (!el) return;
         const info = this.uotiara;
         const inst = info?.install;
-        if (!inst) {
+        if (!inst && !progress) {
             el.textContent = info ? this.t("mods_uotiara_none") : "";
             return;
         }
-        const ticked = inst.mods.filter(m => m.installed).length;
-        const parts = [this.t("mods_uotiara_installed", [inst.version, String(ticked), String(inst.mods.length)])];
-        if (info.latest) {
-            parts.push(info.latest === inst.version
-                ? this.t("mods_uotiara_latest", [info.latest])
-                : this.t("mods_uotiara_update", [info.latest]));
+        const parts: string[] = [];
+        if (inst) {
+            const ticked = inst.mods.filter(m => m.installed).length;
+            parts.push(this.t("mods_uotiara_installed", [inst.version, String(ticked), String(inst.mods.length)]));
+            if (info?.latest) {
+                parts.push(info.latest === inst.version
+                    ? this.t("mods_uotiara_latest", [info.latest])
+                    : this.t("mods_uotiara_update", [info.latest]));
+            }
         }
         if (progress) parts.push(progress);
         el.textContent = parts.join(" · ");
+        if (typeof doneCount === "number" && typeof totalCount === "number" && totalCount > 0) {
+            const bar = document.createElement("progress");
+            bar.max = totalCount;
+            bar.value = Math.min(doneCount, totalCount);
+            bar.style.width = "100%";
+            bar.style.height = "8px";
+            bar.style.marginTop = "4px";
+            bar.style.display = "block";
+            el.appendChild(bar);
+        }
     }
 
     /** Mirror an install/remove done here into the uotiara installer's checkboxes. */
@@ -3162,6 +3283,57 @@ class App {
                     .catch(e => this.log(String(e), "warn"));
             }
         });
+
+        const nps64Pill = document.getElementById("mod-method-nps64-pill");
+        const nps64El = document.getElementById("mod-method-nps64") as HTMLInputElement | null;
+        const nps64Label = document.getElementById("mod-method-nps64-label");
+        const dataPill = document.getElementById("mod-method-data-pill");
+        const modFilesPill = document.getElementById("mod-method-mod-files-pill");
+
+        const applyModCapabilities = (caps: {
+            nps64_present: boolean;
+            nps64_dat_present: boolean;
+            nps64_active: boolean;
+            nps64_version: string | null;
+            has_mod_files: boolean;
+            data_folder_mod_enabled: boolean;
+        }) => {
+            if (dataPill) {
+                dataPill.style.display = (caps.data_folder_mod_enabled || !!this.config.mod_install_data) ? "" : "none";
+            }
+            if (modFilesPill) {
+                modFilesPill.style.display = caps.has_mod_files ? "" : "none";
+            }
+            if (nps64Pill) {
+                const showNps64 = caps.nps64_present && caps.nps64_dat_present;
+                nps64Pill.style.display = showNps64 ? "" : "none";
+                if (nps64El) nps64El.checked = caps.nps64_active;
+                if (nps64Label) {
+                    nps64Label.textContent = caps.nps64_version ? `nps64.dll v${caps.nps64_version}` : "nps64.dll";
+                }
+            }
+        };
+
+        if (isTauri()) {
+            invoke("detect_mod_capabilities")
+                .then((caps: any) => applyModCapabilities(caps))
+                .catch(e => this.log(`detect_mod_capabilities: ${String(e)}`, "warn"));
+        }
+
+        nps64El?.addEventListener("change", () => {
+            if (!isTauri()) return;
+            const enable = nps64El.checked;
+            invoke("toggle_nps64_proxy", { enable })
+                .then((caps: any) => {
+                    applyModCapabilities(caps);
+                    this.log(`nps64.dll proxy ${enable ? "enabled" : "disabled"}${caps?.nps64_version ? ` (v${caps.nps64_version})` : ""}`, "info");
+                })
+                .catch(e => {
+                    nps64El.checked = !enable;
+                    this.log(`toggle_nps64_proxy failed: ${String(e)}`, "error");
+                });
+        });
+
         this.updateModsProfileTarget();
         document.getElementById("btn-apply-mods-game")?.addEventListener("click", () => void this.applyModsToGame());
         document.getElementById("btn-open-mods-dir")?.addEventListener("click", async () => {
@@ -4427,8 +4599,10 @@ class App {
 
         // Login / logout / launch
         document.getElementById("btn-launcher-login")?.addEventListener("click", () => this.launcherDoLogin());
+    document.getElementById("btn-launcher-open-nexon")?.addEventListener("click", () => this.openNexonLauncher());
         document.getElementById("btn-launcher-logout")?.addEventListener("click", () => this.launcherDoLogout());
         document.getElementById("btn-launcher-launch")?.addEventListener("click", () => this.launcherDoLaunch());
+        document.getElementById("btn-launcher-launch-all")?.addEventListener("click", () => this.launcherDoLaunchAll());
         document.getElementById("btn-launcher-import-session")?.addEventListener("click", () => this.launcherImportSession());
         document.getElementById("btn-launcher-installs")?.addEventListener("click", () => this.checkAllInstalls("launcher-installs-panel"));
         document.getElementById("btn-reset-login-cache")?.addEventListener("click", async () => {
@@ -4493,6 +4667,7 @@ class App {
         document.getElementById("btn-profile-delete")?.addEventListener("click", () => this.deleteActiveProfile());
         document.getElementById("btn-profile-save")?.addEventListener("click", () => this.saveProfileEditor());
         document.getElementById("btn-profile-cancel")?.addEventListener("click", () => this.closeProfileEditor());
+        this.setupProfileEditorFields();
 
         // Server dropdown (Launcher tab) and server list (Settings > Launcher)
         document.getElementById("launcher-server-select")?.addEventListener("change", (e) => {
@@ -4544,12 +4719,66 @@ class App {
             if (!profile) return; // no profile yet: migrate on a later start
             // A profile that already stores a session keeps it (it may be newer).
             if (!profile.has_session) {
-                await invoke("launcher_save_profile_session", { id: profile.id, session, expiresIn: 0 });
+                const saved = await invoke("launcher_save_profile_session", { id: profile.id, session, expiresIn: 0 })
+                    .catch(() => null) as { profileId: string; switched: boolean; name: string } | null;
+                await this.adoptSessionOwner(profile.id, saved);
             }
             drop();
         } catch (e) {
             this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_save_to_profile_failed", [String(e)])}`, "warn");
         }
+    }
+
+    /** Hook textarea -> id of its status line. */
+    private hookValidators = new Map<HTMLTextAreaElement, string>();
+    private hookValidateTimers = new Map<string, number>();
+
+    /** Ask the backend whether a hook command can run, debounced on input and on blur. */
+    private setupHookValidation(el: HTMLTextAreaElement | null, statusId: string) {
+        if (!el) return;
+        this.hookValidators.set(el, statusId);
+        const run = () => { void this.renderHookStatus(el, statusId); };
+        el.addEventListener("blur", run);
+        el.addEventListener("input", () => {
+            const pending = this.hookValidateTimers.get(statusId);
+            if (pending !== undefined) window.clearTimeout(pending);
+            this.hookValidateTimers.set(statusId, window.setTimeout(run, 400));
+        });
+    }
+
+    private revalidateAllHooks() {
+        this.hookValidators.forEach((statusId, el) => { void this.renderHookStatus(el, statusId); });
+    }
+
+    /** Green when the hook resolves, orange with a localized reason when it will fail.
+     *  The backend `detail` is English debug text and is never shown as UI text. */
+    private async renderHookStatus(el: HTMLTextAreaElement, statusId: string) {
+        const box = document.getElementById(statusId);
+        if (!box) return;
+        const cmd = el.value.trim();
+        if (!cmd) {
+            box.textContent = "";
+            box.className = "hook-status";
+            box.removeAttribute("title");
+            return;
+        }
+        let verdict: { code: string; level: string; detail?: string };
+        try {
+            verdict = await invoke("validate_hook", { cmd }) as { code: string; level: string; detail?: string };
+        } catch {
+            // Backend without the command: say nothing rather than warn wrongly.
+            box.textContent = "";
+            box.className = "hook-status";
+            return;
+        }
+        if (!box.isConnected) return;
+        const ok = verdict.level === "ok";
+        const key = "hook_status_" + verdict.code;
+        const localized = this.t(key);
+        box.textContent = localized && localized !== key
+            ? localized
+            : ok ? this.t("hook_status_ok") : this.t("hook_status_warn_generic");
+        box.className = "hook-status " + (ok ? "ok" : "warn");
     }
 
     private async loadProfiles() {
@@ -5037,9 +5266,9 @@ class App {
     /** Set by restoreProfileSession when Nexon refused the stored session for good. */
     private restoreReloginDetail: string | null = null;
 
-    /** After restoreProfileSession failed: ask for a new login when Nexon refused
-     *  the session, or when auto-login is on and the session is past its expiry.
-     *  True when the prompt was shown. */
+    /** After restoreProfileSession failed: try one automatic re-login when Nexon
+     *  refused the session, or when auto-login is on and the session is past its
+     *  expiry. True when that automatic attempt ran; the user is never asked. */
     private async promptReloginAfterRestore(p: any): Promise<boolean> {
         const detail = this.restoreReloginDetail;
         if (detail === null && !(p?.auto_login && this.profileSessionExpired(p) && p.is_official !== false)) return false;
@@ -5118,53 +5347,146 @@ class App {
         }
     }
 
+    /** What the user typed in the editor, so re-opening it never blanks the fields. */
+    private profileEditorTyped: { id: string; name: string; email: string; clientDir: string; autoLogin: boolean } | null = null;
+    private profileEditorSaving = false;
+
+    /** Open the profile editor: scrolled into view, name field focused, and the user's
+     *  own typing preserved when they come back to the same profile. */
     private openProfileEditor(mode: "new" | "edit") {
         this.profileEditorMode = mode;
-        const editor = document.getElementById("launcher-profile-editor")!;
+        const editor = document.getElementById("launcher-profile-editor") as HTMLElement;
         editor.classList.remove("hidden");
+        const nameEl = document.getElementById("launcher-profile-name") as HTMLInputElement;
+        const emailEl = document.getElementById("launcher-profile-email") as HTMLInputElement;
+        const dirEl = document.getElementById("launcher-profile-client-dir") as HTMLInputElement;
+        const autoEl = document.getElementById("launcher-profile-autologin") as HTMLInputElement;
+        const typed = this.profileEditorTyped;
         if (mode === "new") {
-            (document.getElementById("launcher-profile-name") as HTMLInputElement).value = "";
-            (document.getElementById("launcher-profile-email") as HTMLInputElement).value = "";
-            (document.getElementById("launcher-profile-client-dir") as HTMLInputElement).value =
-                (document.getElementById("launcher-client-dir") as HTMLInputElement)?.value || "";
-            (document.getElementById("launcher-profile-autologin") as HTMLInputElement).checked = false;
+            nameEl.value = "";
+            emailEl.value = "";
+            autoEl.checked = false;
+            this.profileEditorTyped = null;
+            const currentDir = (document.getElementById("launcher-client-dir") as HTMLInputElement)?.value?.trim() || "";
+            dirEl.value = currentDir;
+            if (!currentDir) {
+                void this.resolveDefaultClientDir().then(d => {
+                    if (d && !dirEl.value.trim()) dirEl.value = d;
+                });
+            }
+        } else if (typed && typed.id === this.activeProfileId) {
+            // Back on the same profile: keep everything the user already typed.
+            nameEl.value = typed.name;
+            emailEl.value = typed.email;
+            dirEl.value = typed.clientDir;
+            autoEl.checked = typed.autoLogin;
         } else {
             const profile = this.launcherProfiles.find(p => p.id === this.activeProfileId);
             if (profile) {
-                (document.getElementById("launcher-profile-name") as HTMLInputElement).value = profile.name;
-                (document.getElementById("launcher-profile-email") as HTMLInputElement).value = profile.email || "";
-                (document.getElementById("launcher-profile-client-dir") as HTMLInputElement).value = profile.client_dir || "";
-                (document.getElementById("launcher-profile-autologin") as HTMLInputElement).checked = !!profile.auto_login;
+                nameEl.value = profile.name || "";
+                emailEl.value = profile.email || "";
+                dirEl.value = profile.client_dir || "";
+                autoEl.checked = !!profile.auto_login;
             }
+            this.profileEditorTyped = null;
         }
+        this.clearProfileEditorErrors();
+        // The editor sits in the middle of a long settings page: bring it into view
+        // instead of leaving the user looking at a "+" that appears to do nothing.
+        requestAnimationFrame(() => {
+            editor.scrollIntoView({ behavior: "smooth", block: "center" });
+            nameEl.focus();
+        });
     }
 
+    /** Drop the "required field" outlines. */
+    private clearProfileEditorErrors() {
+        document.getElementById("launcher-profile-name")?.classList.remove("invalid");
+        document.getElementById("launcher-profile-email")?.classList.remove("invalid");
+    }
+
+    /** Remember the typed fields so a later re-open restores them, and clear a field
+     *  red outline as soon as the user types in it. */
+    private setupProfileEditorFields() {
+        const capture = () => {
+            if (this.profileEditorMode !== "edit" || !this.activeProfileId) return;
+            this.profileEditorTyped = {
+                id: this.activeProfileId,
+                name: (document.getElementById("launcher-profile-name") as HTMLInputElement).value,
+                email: (document.getElementById("launcher-profile-email") as HTMLInputElement).value,
+                clientDir: (document.getElementById("launcher-profile-client-dir") as HTMLInputElement).value,
+                autoLogin: (document.getElementById("launcher-profile-autologin") as HTMLInputElement).checked,
+            };
+        };
+        for (const fieldId of ["launcher-profile-name", "launcher-profile-email", "launcher-profile-client-dir"]) {
+            document.getElementById(fieldId)?.addEventListener("input", (ev) => {
+                (ev.target as HTMLElement | null)?.classList.remove("invalid");
+                capture();
+            });
+        }
+        document.getElementById("launcher-profile-autologin")?.addEventListener("change", capture);
+    }
     private closeProfileEditor() {
         this.profileEditorMode = null;
         document.getElementById("launcher-profile-editor")?.classList.add("hidden");
     }
 
     private async saveProfileEditor() {
-        const name = (document.getElementById("launcher-profile-name") as HTMLInputElement).value.trim();
-        const clientDir = (document.getElementById("launcher-profile-client-dir") as HTMLInputElement).value.trim();
-        const autoLogin = (document.getElementById("launcher-profile-autologin") as HTMLInputElement).checked;
+        // A double click must never create two profiles.
+        if (this.profileEditorSaving) return;
+        const nameEl = document.getElementById("launcher-profile-name") as HTMLInputElement;
         const emailEl = document.getElementById("launcher-profile-email") as HTMLInputElement;
-        const email = emailEl?.value.trim() ||
-            this.launcherProfiles.find(p => p.id === this.activeProfileId)?.email || "";
+        const dirEl = document.getElementById("launcher-profile-client-dir") as HTMLInputElement;
+        const autoEl = document.getElementById("launcher-profile-autologin") as HTMLInputElement;
+        const saveBtn = document.getElementById("btn-profile-save") as HTMLButtonElement | null;
+        const name = nameEl.value.trim();
+        let clientDir = dirEl.value.trim();
+        const autoLogin = autoEl.checked;
+        const id = this.profileEditorMode === "edit" ? this.activeProfileId : null;
         // Servers live in the Server list now; an edited profile keeps what it stored.
-        const prev = this.profileEditorMode === "edit" ? this.launcherProfiles.find(p => p.id === this.activeProfileId) : null;
+        const prev = id ? this.launcherProfiles.find(p => p.id === id) : null;
         const useCustom = prev?.is_official === false;
         const loginIp = prev?.login_ip || null;
         const loginPort = prev?.login_port || null;
         const chatIp = prev?.chat_ip || null;
         const chatPort = prev?.chat_port || null;
+        // A profile imported from the Nexon Launcher has no email by design; every
+        // other profile needs one so two accounts can never look the same.
+        const email = emailEl.value.trim() || (id ? (prev?.email || "") : "");
 
-        if (!name) { this.setLauncherStatus(this.t("launcher_profile_name_required"), "error"); return; }
-        if (!clientDir) { this.setLauncherStatus(this.t("launcher_folder_required"), "error"); return; }
+        this.clearProfileEditorErrors();
+        const missing: string[] = [];
+        if (!name) { nameEl.classList.add("invalid"); missing.push(this.t("launcher_profile_name_label")); }
+        if (!prev?.is_launcher_imported && !email) { emailEl.classList.add("invalid"); missing.push(this.t("label_email")); }
+        if (missing.length) {
+            const msg = this.t("launcher_profile_fields_required", [missing.join(", ")]);
+            this.setLauncherStatus(msg, "error");
+            this.log(this.t("log_tag_launcher") + " " + msg, "error");
+            if (nameEl.classList.contains("invalid")) nameEl.focus(); else emailEl.focus();
+            return;
+        }
+        // The same name and email as a saved profile: that is a duplicate, not an edit.
+        const dup = this.launcherProfiles.find(p => p.id !== id &&
+            (p.name || "").trim().toLowerCase() === name.toLowerCase() &&
+            (p.email || "").trim().toLowerCase() === email.toLowerCase());
+        if (dup) {
+            const msg = this.t("launcher_profile_duplicate", [dup.name]);
+            this.setLauncherStatus(msg, "error");
+            this.log(this.t("log_tag_launcher") + " " + msg, "error");
+            nameEl.classList.add("invalid");
+            nameEl.focus();
+            return;
+        }
+        if (!clientDir) {
+            clientDir = await this.resolveDefaultClientDir();
+            dirEl.value = clientDir;
+        }
 
-        const id = this.profileEditorMode === "edit" ? this.activeProfileId : null;
-
+        this.profileEditorSaving = true;
+        const saveLabel = saveBtn?.textContent || "";
+        if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = this.t("launcher_profile_saving"); }
         try {
+            // The edited profile id is always passed: an edit updates it, never duplicates it.
             const newId = await invoke("launcher_save_profile", {
                 id, name, email, clientDir, autoLogin,
                 profileType: prev?.profile_type || "manual",
@@ -5173,17 +5495,22 @@ class App {
                 isOfficial: !useCustom,
             }) as string;
             this.activeProfileId = newId;
+            this.profileEditorTyped = null;
             (document.getElementById("launcher-client-dir") as HTMLInputElement).value = clientDir;
-            await this.loadProfiles();
             // A brand-new profile forces the in-app Nexon login to sign out, so the
             // next login is for this account, not whoever was signed in before.
             if (id === null) { await invoke("clear_nexon_login").catch(() => {}); }
             this.closeProfileEditor();
+            await this.loadProfiles();
             this.setLauncherStatus(this.t("launcher_profile_saved", [name]), "ok");
-            this.log(`${this.t("log_tag_launcher")} ${this.t("launcher_profile_saved", [name])}`, "info");
+            this.log(this.t("log_tag_launcher") + " " + this.t("launcher_profile_saved", [name]), "info");
         } catch (e: any) {
             this.setLauncherStatus(this.t("features_save_failed", [String(e)]), "error");
-            this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_profile_save_failed", [String(e)])}`, "error");
+            this.log(this.t("log_tag_launcher") + " " + this.t("log_launcher_profile_save_failed", [String(e)]), "error");
+            // The editor stays open on failure so the values can be retried.
+        } finally {
+            this.profileEditorSaving = false;
+            if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = saveLabel; }
         }
     }
 
@@ -5286,17 +5613,122 @@ class App {
         }
     }
 
+    /** Save a session on a profile, then follow the backend when the session turned out
+     *  to belong to a different Nexon account: `profileId` is where it was really stored
+     *  (an existing profile of that account, or a new one) so that becomes the active
+     *  profile -- the next launch can never use the wrong account. One orange line names
+     *  both profiles so the switch is impossible to miss. */
+    private async adoptSessionOwner(previousId: string | null, saved: { profileId: string; switched: boolean; name: string } | null | undefined) {
+        if (!saved?.profileId) return;
+        if (saved.switched) {
+            const previous = this.launcherProfiles.find(p => p.id === previousId)?.name || this.t("launcher_profile_unknown");
+            const msg = this.t("log_account_switched", [previous, saved.name || saved.profileId]);
+            this.log(`${this.t("log_tag_launcher")} ${msg}`, "warn");
+        }
+        this.activeProfileId = saved.profileId;
+        try { await invoke("launcher_set_active_profile", { id: saved.profileId }); } catch { /* next save retries */ }
+    }
+
+    /**
+     * Sign in through Nexon's own page opened in the APP's browser tab instead of a
+     * separate OS window: the browser webview shares this app's WebView2 cookie store,
+     * so a normal sign-in there is readable by `nexon_poll_browser_login`. It switches
+     * to the Browser tab, opens one tab (Google/social SSO links open their own tabs),
+     * and once the session appears it closes the tab and returns to the Launcher tab.
+     * Returns the same shape as `nexon_login_webview`, or null when it gives up (the
+     * caller then falls back to the isolated window).
+     */
+    private async nexonLoginInBrowser(): Promise<{ session: any; expiresIn: number } | null> {
+        let label: string | null = null;
+        try {
+            // Drop stale Nexon cookies first: this store is shared with the user's normal
+            // browsing, and picking up another account's cookie is exactly the mix-up the
+            // profile fingerprints guard against.
+            // `clear_nexon_login` is the registered command; it is `clear_nexon_cookies` plus
+            // the login-state reset, so it is the right one to call here.
+            await invoke("clear_nexon_login").catch(() => {});
+            if (!this.isBrowserTabActive()) {
+                document.querySelector('.nav-item[data-tab="browser"]')?.dispatchEvent(new Event("click"));
+                await new Promise((r) => window.setTimeout(r, 150));
+            }
+            label = await invoke("browser_new_tab", { url: NEXON_LOGIN_URL }) as string;
+            this.setLauncherStatus(this.t("launcher_login_popup"), "busy");
+            // Prefill the account's email in Nexon's own form: it is the one field we know
+            // and it saves typing on every re-login. Best effort only.
+            const email = (this.activeProfile()?.email || "").trim();
+            if (email) {
+                const js = `(() => {
+                    const want = ${JSON.stringify(email)};
+                    const pick = () => document.querySelector('input[type=email], input#email, input[name=email], input[autocomplete=username]');
+                    const apply = () => {
+                        const el = pick();
+                        if (!el) return false;
+                        if (!el.value) {
+                            el.focus();
+                            el.value = want;
+                            el.dispatchEvent(new Event('input', { bubbles: true }));
+                            el.dispatchEvent(new Event('change', { bubbles: true }));
+                            el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+                        }
+                        return true;
+                    };
+                    if (apply()) return;
+                    let n = 0;
+                    const timer = setInterval(() => { if (apply() || ++n > 60) clearInterval(timer); }, 250);
+                })();`;
+                for (const delay of [900, 2500]) {
+                    await new Promise((r) => window.setTimeout(r, delay));
+                    await invoke("browser_eval", { js }).catch(() => {});
+                }
+            }
+            const deadline = Date.now() + 10 * 60 * 1000;
+            while (Date.now() < deadline) {
+                await new Promise((r) => window.setTimeout(r, 2000));
+                // Stop at once if the user closed the login tab instead of polling 10 min.
+                const tabsNow = await invoke("browser_tabs").catch(() => null) as { tabs?: { label: string }[] } | null;
+                if (label && tabsNow?.tabs && !tabsNow.tabs.some((tb) => tb.label === label)) {
+                    return null;   // user closed the login tab: fall back to the login window
+                }
+                const res = await invoke("nexon_poll_browser_login", { profileId: this.activeProfileId || null })
+                    .catch(() => null) as { session?: any; expiresIn?: number } | null;
+                if (res?.session) {
+                    const expiresIn = Number(res.expiresIn ?? 0) || 0;
+                    label = null;
+                    // Start the Browser tab clean: close everything the sign-in left open
+                    // (Nexon, Google/SSO, any server page) and show the site home in the
+                    // first tab. More durable than tracking every login URL, which only
+                    // grows with the private and JP/KR/CN servers.
+                    await invoke("browser_reset_home").catch(() => {});
+                    document.querySelector('.nav-item[data-tab="launcher"]')?.dispatchEvent(new Event("click"));
+                    return { session: res.session, expiresIn };
+                }
+            }
+            return null;
+        } catch (e) {
+            this.log(`${this.t("log_tag_launcher")} in-app browser sign-in unavailable: ${String(e)}`, "warn");
+            return null;
+        } finally {
+            if (label) await invoke("browser_reset_home").catch(() => {});
+        }
+    }
+
     private async launcherDoLogin() {
         const active = this.activeProfile();
         if (active?.is_launcher_imported) {
             if (active.imported_from === "nexon_launcher") {
-                await this.launcherImportSession();
+                // Re-import first (silent refresh from the Nexon Launcher's cookies),
+                // but if that store is logged out or its session is dead, fall through
+                // to the interactive Nexon login window instead of dead-ending: the
+                // account-fingerprint guard in the backend keeps a different account
+                // from overwriting this profile.
+                const imported = await this.launcherImportSession().catch(() => false);
+                if (imported) return;
+            } else {
+                const msg = this.t("launcher_imported_no_webview", [active.imported_from || active.profile_type || "launcher"]);
+                this.setLauncherStatus(msg, "error");
+                this.log(`${this.t("log_tag_launcher")} ${msg}`, "warn");
                 return;
             }
-            const msg = this.t("launcher_imported_no_webview", [active.imported_from || active.profile_type || "launcher"]);
-            this.setLauncherStatus(msg, "error");
-            this.log(`${this.t("log_tag_launcher")} ${msg}`, "warn");
-            return;
         }
         // Nexon's own login page in a window (as Rua and the NXL launcher do): the direct
         // API login now always demands a CAPTCHA token (code 20048), so it is not offered.
@@ -5306,21 +5738,51 @@ class App {
 
         try {
             this.setLauncherStatus(this.t("launcher_login_popup"), "busy");
-            const result = await invoke("nexon_login_webview", {
+            const inApp = await this.nexonLoginInBrowser();
+            const result = inApp ?? await invoke("nexon_login_webview", {
                 profileId: this.activeProfileId || null,
                 title: this.t("login_window_title"),
                 verifyTitle: this.t("login_window_verify"),
+                // Prefill the account's email so only the password is left to type.
+                email: active?.email || null,
             }) as any;
             this.launcherSession = result.session;
+            if (!this.activeProfileId) {
+                const clientDir = await this.resolveDefaultClientDir();
+                const newId = await invoke("launcher_save_profile", {
+                    id: null,
+                    name: "Nexon NA (Official)",
+                    email: "",
+                    clientDir,
+                    autoLogin: true,
+                    profileType: "manual",
+                    importedFrom: null,
+                    loginIp: null,
+                    loginPort: null,
+                    chatIp: null,
+                    chatPort: null,
+                    isOfficial: true,
+                }) as string;
+                this.activeProfileId = newId;
+                await invoke("launcher_set_active_profile", { id: newId }).catch(() => {});
+                const dirEl = document.getElementById("launcher-client-dir") as HTMLInputElement | null;
+                if (dirEl && clientDir) dirEl.value = clientDir;
+            }
             // Always keep the session on the selected profile (backend store; never localStorage).
             if (this.activeProfileId && result.session.session_token) {
-                await invoke("launcher_save_profile_session", {
-                    id: this.activeProfileId,
+                const previousId = this.activeProfileId;
+                await invoke("launcher_set_active_profile", { id: previousId }).catch(() => {});
+                const saved = await invoke("launcher_save_profile_session", {
+                    id: previousId,
                     session: result.session,
                     expiresIn: this.sessionSecs(result.expiresIn, 28800),
                     fresh: true,
                     source: "webview",
-                }).catch(() => {});
+                }).catch((e) => {
+                    this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_save_session_failed", [String(e)])}`, "warn");
+                    return null;
+                }) as { profileId: string; switched: boolean; name: string } | null;
+                await this.adoptSessionOwner(previousId, saved);
                 await this.loadProfiles();
             }
             this.updateLauncherUI(true);
@@ -5329,7 +5791,8 @@ class App {
             this.fetchLauncherVersion();
         } catch (e: any) {
             this.setLauncherStatus(this.t("launcher_login_failed", [String(e)]), "error");
-            this.log(`${this.t("log_tag_launcher")} ${this.t("launcher_login_failed", [String(e)])}`, "error");
+            // During the automatic re-login the single red line comes from noteReloginFailure().
+            this.log(`${this.t("log_tag_launcher")} ${this.t("launcher_login_failed", [String(e)])}`, this.reloginQuiet ? "warn" : "error");
         } finally {
             btn.disabled = false;
         }
@@ -5345,7 +5808,7 @@ class App {
         (document.getElementById("launcher-maintenance-value") as HTMLElement).textContent = "—";
     }
 
-    private async launcherImportSession() {
+    private async launcherImportSession(): Promise<boolean> {
         const btn = (document.getElementById("btn-launcher-import-session") || document.getElementById("btn-launcher-login")) as HTMLButtonElement | null;
         if (btn) btn.disabled = true;
         this.setLauncherStatus(this.t("launcher_importing_session"), "busy");
@@ -5355,12 +5818,77 @@ class App {
             this.setLauncherStatus(this.t("launcher_session_imported"), "ok");
             this.log(`${this.t("log_tag_launcher")} ${this.t("launcher_session_imported")}`, "info");
             this.fetchLauncherVersion();
+            return true;
         } catch (e) {
-            this.setLauncherStatus(this.t("launcher_import_failed", [String(e)]), "error");
-            this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_session_import_failed", [String(e)])}`, "error");
+            const err = this.cleanErr(e);
+            this.setLauncherStatus(this.t("launcher_import_failed", [err]), "error");
+            // During the automatic re-login the single red line comes from noteReloginFailure().
+            this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_session_import_failed", [err])}`, this.reloginQuiet ? "warn" : "error");
+            this.offerOpenNexonLauncher(err);
+            return false;
         } finally {
             if (btn) btn.disabled = false;
         }
+    }
+
+    /** Errors that mean the official Nexon Launcher is closed or busy: the one thing
+     *  that actually fixes them is starting it, so offer that right there. */
+    private isNexonLauncherError(text: string): boolean {
+        return /nexon launcher|sdk pipe|pipe is already in use|launcher is not running/i.test(text);
+    }
+
+    /** Show the "Open Nexon Launcher" button (or hide it when it is not relevant). */
+    private offerOpenNexonLauncher(errText: string) {
+        if (!this.isNexonLauncherError(errText)) return;
+        document.getElementById("btn-launcher-open-nexon")?.classList.remove("hidden");
+        this.log(`${this.t("log_tag_launcher")} ${this.t("log_open_nexon_launcher_hint")}`, "warn");
+    }
+
+    /** "Open it for me": start the official launcher so the user can sign in there,
+     *  then pull the session it writes with the normal import path. */
+    private async openNexonLauncher() {
+        const btn = document.getElementById("btn-launcher-open-nexon") as HTMLButtonElement | null;
+        if (btn) btn.disabled = true;
+        try {
+            await invoke("nexon_launcher_open");
+            this.setLauncherStatus(this.t("launcher_nexon_launcher_opened"), "busy");
+            this.log(`${this.t("log_tag_launcher")} ${this.t("log_nexon_launcher_opened")}`, "info");
+        } catch (e) {
+            const msg = this.t("launcher_nexon_launcher_open_failed", [this.cleanErr(e)]);
+            this.setLauncherStatus(msg, "error");
+            this.log(`${this.t("log_tag_launcher")} ${msg}`, "error");
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
+    /** A launcher-tab error is already in the console: let the big red box fade out
+     *  instead of sitting there until the next launch. */
+    private launcherResultFadeTimer: number | undefined;
+    /** Bumped whenever the box is re-used so an older fade cannot hide a newer message. */
+    private launcherResultFadeToken = 0;
+    private fadeLauncherResult(el: HTMLElement | null) {
+        if (!el) return;
+        this.cancelLauncherResultFade();
+        const token = ++this.launcherResultFadeToken;
+        this.launcherResultFadeTimer = window.setTimeout(() => {
+            this.launcherResultFadeTimer = undefined;
+            if (token !== this.launcherResultFadeToken) return;
+            el.classList.add("fading");
+            window.setTimeout(() => {
+                if (token !== this.launcherResultFadeToken) return;
+                el.classList.remove("fading");
+                el.classList.add("hidden");
+            }, 700);
+        }, 5000);
+    }
+
+    /** A new launch result replaces the old one: stop any pending fade (outer or inner). */
+    private cancelLauncherResultFade() {
+        this.launcherResultFadeToken++;
+        if (this.launcherResultFadeTimer === undefined) return;
+        window.clearTimeout(this.launcherResultFadeTimer);
+        this.launcherResultFadeTimer = undefined;
     }
 
     private switchToLauncherTab() {
@@ -5379,7 +5907,13 @@ class App {
             const info = await invoke("get_mabi_version_local") as { client_dir?: string } | null;
             if (info?.client_dir?.trim()) return info.client_dir.trim();
         } catch {}
-        return (this.config.patcher_game_path || "").trim();
+        const cfgPath = (this.config.patcher_game_path || "").trim();
+        if (cfgPath) return cfgPath;
+        try {
+            const fallback = await invoke("get_default_client_dir") as string;
+            if (fallback?.trim()) return fallback.trim();
+        } catch {}
+        return ".";
     }
 
     /** Use an imported session: ensure an imported profile + client_dir exist, save the session, and reload profiles. */
@@ -5436,8 +5970,13 @@ class App {
             }
         }
         if (this.activeProfileId && session?.session_token) {
-            await invoke("launcher_save_profile_session", { id: this.activeProfileId, session, expiresIn: this.sessionSecs(expiresIn, 86400), fresh: true })
-                .catch((e) => this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_save_to_profile_failed", [String(e)])}`, "warn"));
+            const previousId = this.activeProfileId;
+            const saved = await invoke("launcher_save_profile_session", { id: previousId, session, expiresIn: this.sessionSecs(expiresIn, 86400), fresh: true })
+                .catch((e) => {
+                    this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_save_to_profile_failed", [String(e)])}`, "warn");
+                    return null;
+                }) as { profileId: string; switched: boolean; name: string } | null;
+            await this.adoptSessionOwner(previousId, saved);
             await this.loadProfiles();
         }
         this.updateLauncherUI(true);
@@ -5474,33 +6013,80 @@ class App {
         return String(e ?? "").split(App.RELOGIN_MARKER).join("").split(App.MAINTENANCE_MARKER).join("").trim();
     }
 
-    /** The session could not be refreshed: offer to log in again. One log line,
-     *  with Nexon's reason (`detail`) when there is one. */
-    private async promptRelogin(detail?: string) {
+    private suppressReloginPrompt = false;
+    /** One automatic re-login attempt at a time, per profile. */
+    private reloginAttempt: Record<string, boolean> = {};
+    /** The single red "could not log in again" line is not repeated for this long. */
+    private reloginNoticeAt: Record<string, number> = {};
+    private static readonly RELOGIN_NOTICE_MS = 10 * 60 * 1000;
+    /** Set while the automatic re-login runs: the commands it calls drop their own
+     *  error lines to `warn` so the failure is reported exactly once, in red, by
+     *  noteReloginFailure(). */
+    private reloginQuiet = false;
+
+    /** Called when Nexon refused the stored session and it could not be refreshed.
+     *  There is no confirmation dialog: the re-login is attempted right away and the
+     *  result decides what happens next. Returns true when the profile is signed in
+     *  again, so a launch that failed can continue once. On failure exactly one red
+     *  console line is written per profile+message per 10 minutes. */
+    private async promptRelogin(detail?: string): Promise<boolean> {
+        const pid = this.activeProfileId || "__default__";
+        const reason = this.cleanErr(detail ?? "") || this.t("launcher_session_expired");
+        const failure = this.t("launcher_relogin_auto_failed", [reason]);
+        if (this.reloginAttempt[pid]) return false;    // already trying: never loop
         const active = this.activeProfile();
-        const msg = this.t("launcher_session_expired") + (detail ? ` (${detail})` : "");
-        this.setLauncherStatus(this.t("launcher_session_expired"), "error");
-        this.log(`${this.t("log_tag_launcher")} ${msg}`, "warn");
-        if (active?.is_launcher_imported) {
-            this.switchToLauncherTab();
-            if (active.imported_from === "nexon_launcher") {
-                const again = await ask(this.t("launcher_imported_relogin_prompt"), { title: this.t("launcher_relogin_title"), kind: "warning" });
-                if (!again) return;
-                await this.launcherImportSession();
-            } else {
-                this.log(`${this.t("log_tag_launcher")} ${this.t("launcher_imported_no_webview", [active.imported_from || active.profile_type || "launcher"])}`, "warn");
-            }
-            return;
+        if (active && active.is_official === false) return false;   // private server: no Nexon login
+        if (this.suppressReloginPrompt) {
+            // "Launch All" walks the profiles one by one: report, do not hijack the window.
+            this.noteReloginFailure(pid, failure);
+            return false;
         }
-        const again = await ask(this.t("launcher_relogin_prompt"), { title: this.t("launcher_relogin_title"), kind: "warning" });
-        // Keep the session unless the user chose to log in again.
-        if (!again) return;
-        this.launcherDoLogout();
-        this.switchToLauncherTab();
-        await this.launcherDoLogin();
+        this.reloginAttempt[pid] = true;
+        this.reloginQuiet = true;
+        this.setLauncherStatus(this.t("launcher_session_expired"), "error");
+        this.log(`${this.t("log_tag_launcher")} ${this.t("log_relogin_attempt")}`, "info");
+        try {
+            if (active?.is_launcher_imported) {
+                this.switchToLauncherTab();
+                if (active.imported_from === "nexon_launcher") {
+                    // The official launcher still holds the cookies: re-import them. Use the
+                    // return value: a failed import leaves the previous (expired) session in
+                    // place, so testing this.launcherSession would claim success.
+                    if (await this.launcherImportSession() && this.launcherSession) return true;
+                } else {
+                    this.log(`${this.t("log_tag_launcher")} ${this.t("launcher_imported_no_webview", [active.imported_from || active.profile_type || "launcher"])}`, "warn");
+                }
+            } else {
+                // Nexon's own page in the login window: it signs in from the cookies it
+                // kept and only asks for the password when Nexon wants it.
+                this.launcherDoLogout();
+                this.switchToLauncherTab();
+                await this.launcherDoLogin();
+                if (this.launcherSession) return true;
+            }
+            this.noteReloginFailure(pid, failure);
+            return false;
+        } catch (e) {
+            this.noteReloginFailure(pid, failure + " (" + this.cleanErr(e) + ")");
+            return false;
+        } finally {
+            this.reloginQuiet = false;
+            this.reloginAttempt[pid] = false;
+        }
     }
 
-    private async launcherDoLaunch() {
+    /** The one red console line for a failed automatic re-login, deduped per
+     *  profile+message so a retry-happy caller cannot spam it. */
+    private noteReloginFailure(pid: string, message: string) {
+        const key = pid + "|" + message;
+        const now = Date.now();
+        if (now - (this.reloginNoticeAt[key] ?? 0) < App.RELOGIN_NOTICE_MS) return;
+        this.reloginNoticeAt[key] = now;
+        this.setLauncherStatus(message, "error");
+        this.log(`${this.t("log_tag_launcher")} ${message}`, "error");
+    }
+
+    private async launcherDoLaunch(retriedAfterRelogin = false): Promise<void> {
         const isCustomServer = !this.activeProfileIsOfficial;
         if (!isCustomServer && !this.launcherSession) {
             this.setLauncherStatus(this.t("launcher_login_first"), "error");
@@ -5509,13 +6095,18 @@ class App {
         if (!isCustomServer) {
             const active = this.launcherProfiles.find(p => p.id === this.activeProfileId);
             if (this.profileSessionExpired(active) && !(await this.restoreProfileSession(active))) {
-                // Past its expiry and Nexon would not renew it: log in again.
-                await this.promptRelogin(this.restoreReloginDetail ?? undefined);
-                return;
+                // Past its expiry and Nexon would not renew it: one automatic attempt,
+                // then carry this launch on if that signed us back in.
+                if (retriedAfterRelogin) return;
+                if (!(await this.promptRelogin(this.restoreReloginDetail ?? undefined))) return;
+                return this.launcherDoLaunch(true);
             }
         }
-        const clientDir = (document.getElementById("launcher-client-dir") as HTMLInputElement).value.trim();
-        if (!clientDir) { this.setLauncherStatus(this.t("launcher_folder_required"), "error"); return; }
+        let clientDir = (document.getElementById("launcher-client-dir") as HTMLInputElement).value.trim();
+        if (!clientDir) {
+            clientDir = await this.resolveDefaultClientDir();
+            (document.getElementById("launcher-client-dir") as HTMLInputElement).value = clientDir;
+        }
 
         // No admin check here: from a normal (non-elevated) mabi-patcher, Client.exe
         // starts through ShellExecuteEx with --mabi-map and the ticket hand-off works.
@@ -5549,7 +6140,8 @@ class App {
             }) as any;
             if (r.relogin_required) {
                 btn.disabled = false;
-                await this.promptRelogin(this.cleanErr(r.error ?? "") || undefined);
+                if (retriedAfterRelogin) return;
+                if (await this.promptRelogin(this.cleanErr(r.error ?? "") || undefined)) return this.launcherDoLaunch(true);
                 return;
             }
             if (r.session) {
@@ -5558,12 +6150,15 @@ class App {
                 if (r.sessionExpiresIn && !r.session.refreshed_expires_in) r.session.refreshed_expires_in = r.sessionExpiresIn;
                 this.keepRefreshedSession(r.session);
             }
+            const pname = this.activeProfileName();
+            const profileSuffix = pname ? ` [${pname}]` : "";
             const result = document.getElementById("launcher-launch-result")!;
-            result.textContent = this.t("launcher_launched_exe", [String(r.executable), String(r.argumentCount)]) + (r.patchAvailable ? " — " + this.t("launcher_update_available_suffix") : "");
+            result.textContent = this.t("launcher_launched_exe", [String(r.executable), String(r.argumentCount)]) + profileSuffix + (r.patchAvailable ? " — " + this.t("launcher_update_available_suffix") : "");
+            this.cancelLauncherResultFade();
             result.className = "launcher-launch-result success";
             result.classList.remove("hidden");
             this.setLauncherStatus(this.t("launcher_launched"), "ok");
-            this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_launched", [String(r.executable), String(r.argumentCount)])}`, "info");
+            this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_launched", [String(r.executable), String(r.argumentCount)])}${profileSuffix}`, "info");
             if (postLaunchCmd) this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_post_launch", [postLaunchCmd])}`, "info");
             if (this.config.launcher_minimize_on_launch) invoke("hide_to_tray").catch(() => {});
         } catch (e: any) {
@@ -5571,18 +6166,74 @@ class App {
             // Any failed token refresh means the stored session is dead: offer a fresh login.
             if (this.isReloginError(e)) {
                 btn.disabled = false;
-                await this.promptRelogin(this.cleanErr(e));
+                if (retriedAfterRelogin) return;
+                if (await this.promptRelogin(this.cleanErr(e))) return this.launcherDoLaunch(true);
                 return;
             }
             const err = this.cleanErr(e);
+            if (err.includes("Client.exe not found")) {
+                const createHere = await ask(
+                    this.t("launcher_create_folder_confirm", [clientDir]),
+                    { title: this.t("launcher_create_folder_title"), kind: "warning" }
+                );
+                if (createHere) {
+                    this.config.patcher_game_path = clientDir;
+                    const patchPathEl = document.getElementById("patcher-game-path") as HTMLInputElement | null;
+                    if (patchPathEl) patchPathEl.value = clientDir;
+                    document.querySelector('.nav-item[data-tab="patcher"]')?.dispatchEvent(new Event('click'));
+                    void this.runPatcher(clientDir, false);
+                    return;
+                }
+            }
             const result = document.getElementById("launcher-launch-result")!;
             result.textContent = this.t("launcher_launch_failed", [err]);
             result.className = "launcher-launch-result error";
             result.classList.remove("hidden");
+            // The console keeps the message; the red box fades after a few seconds.
+            this.fadeLauncherResult(result);
+            this.offerOpenNexonLauncher(err);
             this.setLauncherStatus(this.t("launcher_launch_error", [err]), "error");
             this.log(`${this.t("log_tag_launcher")} ${this.t("launcher_launch_failed", [err])}`, "error");
         } finally {
             btn.disabled = false;
+        }
+    }
+
+    private async launcherDoLaunchAll() {
+        const list = [...(this.launcherProfiles || [])];
+        if (!list.length) {
+            this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_no_profiles")}`, "warn");
+            return;
+        }
+        const allBtn = document.getElementById("btn-launcher-launch-all") as HTMLButtonElement | null;
+        if (allBtn) allBtn.disabled = true;
+        const prevId = this.activeProfileId;
+        try {
+            let launched = 0;
+            // Suppress the automatic re-login dialogs for the WHOLE batch, not just the
+            // profile selection: a launch itself can hit relogin_required, and opening the
+            // login tab in the middle of "Launch All" would hijack the window.
+            this.suppressReloginPrompt = true;
+            for (let i = 0; i < list.length; i++) {
+                const p = list[i];
+                await this.selectProfile(p.id);
+                if (this.activeProfileIsOfficial && !this.launcherSession) {
+                    this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_skip_not_logged_in", [p.name])}`, "warn");
+                    continue;
+                }
+                if (launched > 0) {
+                    await new Promise((r) => setTimeout(r, 2500));
+                }
+                this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_launching_profile", [String(i + 1), String(list.length), p.name])}`, "info");
+                await this.launcherDoLaunch();
+                launched++;
+            }
+            if (prevId) {
+                await this.selectProfile(prevId);
+            }
+        } finally {
+            this.suppressReloginPrompt = false;
+            if (allBtn) allBtn.disabled = false;
         }
     }
 
@@ -5757,6 +6408,7 @@ class App {
             return;
         }
         this.pushBrowserTheme();
+        this.renderNexonLoginTab();
         if (this.browserPoll === undefined) this.browserPoll = window.setInterval(() => this.pollBrowser(), 1000);
         this.pollBrowser();
     }
@@ -5807,6 +6459,66 @@ class App {
         } catch { /* webview closing */ }
     }
 
+    // The Nexon login window is a separate, isolated webview (intentionally: it keeps
+    // accounts from sharing cookies). It still belongs in the Browser tab strip while
+    // it is open, so it can be brought back with one click.
+    private nexonLoginOpen = false;
+    private nexonLoginSwitchedTab = false;
+    private tabBeforeNexonLogin: string | null = null;
+
+    private showNexonLoginTab() {
+        if (this.nexonLoginOpen) return;
+        this.nexonLoginOpen = true;
+        const activeTab = document.querySelector(".nav-item.active")?.getAttribute("data-tab") || null;
+        this.tabBeforeNexonLogin = activeTab;
+        // Always bring the sign-in into view: a separate OS window can end up behind
+        // the launcher, and the pseudo-tab only exists once the Browser tab has
+        // rendered its strip -- so switching (and creating the tab on demand) is what
+        // makes the login discoverable instead of invisible.
+        if (activeTab !== "browser") {
+            this.nexonLoginSwitchedTab = true;
+            document.querySelector('.nav-item[data-tab="browser"]')?.dispatchEvent(new Event("click"));
+        }
+        this.renderNexonLoginTab();
+        // showBrowserTab may still be creating the webview, which re-renders the strip.
+        window.setTimeout(() => this.renderNexonLoginTab(), 80);
+        window.setTimeout(() => this.renderNexonLoginTab(), 400);
+    }
+
+    private hideNexonLoginTab() {
+        if (!this.nexonLoginOpen) return;
+        this.nexonLoginOpen = false;
+        document.getElementById("browser-nexon-login-tab")?.remove();
+        const back = this.tabBeforeNexonLogin;
+        this.tabBeforeNexonLogin = null;
+        if (this.nexonLoginSwitchedTab && back && back !== "browser") {
+            document.querySelector('.nav-item[data-tab="' + back + '"]')?.dispatchEvent(new Event("click"));
+        }
+        this.nexonLoginSwitchedTab = false;
+    }
+
+    /** Keep the "Nexon Login" pseudo-tab last in the strip; renderBrowserTabs rebuilds
+     *  the strip, so this is called again after every rebuild. */
+    private renderNexonLoginTab() {
+        const strip = document.getElementById("browser-tabs");
+        if (!strip || !this.nexonLoginOpen) return;
+        document.getElementById("browser-nexon-login-tab")?.remove();
+        const el = document.createElement("div");
+        el.id = "browser-nexon-login-tab";
+        el.className = "browser-tab nexon-login-tab";
+        el.setAttribute("role", "tab");
+        el.title = this.t("browser_nexon_login_tab_hint");
+        const name = document.createElement("span");
+        name.className = "browser-tab-title";
+        name.textContent = this.t("browser_nexon_login_tab");
+        el.appendChild(name);
+        el.addEventListener("click", () => {
+            if (this.scriptsOpen) this.closeScriptsPanel();
+            invoke("nexon_login_focus").catch(() => {});
+        });
+        strip.appendChild(el);
+    }
+
     private setupBrowser() {
         if (!isTauri()) return;
         const act = (a: string) => invoke("browser_action", { action: a }).catch(e => this.log(this.t("log_browser_failed", [String(e)]), "warn"));
@@ -5837,6 +6549,12 @@ class App {
             invoke("browser_new_tab", { url: null }).catch(e => this.log(this.t("log_browser_failed", [String(e)]), "error"));
         });
         listen("browser-tabs", (ev: any) => this.renderBrowserTabs(ev?.payload));
+        // The isolated Nexon login window opens/closes: show it as a tab while it lives.
+        listen("nexon-login", (ev: any) => {
+            const state = ev?.payload?.state;
+            if (state === "open") this.showNexonLoginTab();
+            else if (state === "closed") this.hideNexonLoginTab();
+        });
         // Userscripts panel.
         document.getElementById("btn-browser-scripts")?.addEventListener("click", () => {
             if (this.scriptsOpen) this.closeScriptsPanel(); else this.openScriptsPanel();
@@ -5896,6 +6614,7 @@ class App {
             strip.appendChild(el);
             if (tab.label === p.active) el.scrollIntoView({ block: "nearest", inline: "nearest" });
         }
+        this.renderNexonLoginTab();
         this.pollBrowser();
     }
 
@@ -6343,6 +7062,7 @@ class App {
             { id: "settings-app-auto-update", prop: "app_auto_update" },
             { id: "settings-mods-auto-update", prop: "mods_auto_update" },
             { id: "settings-launcher-auto-launch", prop: "launcher_auto_launch" },
+            { id: "settings-launcher-auto-launch-all", prop: "launcher_auto_launch_all" },
             { id: "settings-launcher-minimize-on-launch", prop: "launcher_minimize_on_launch" },
             { id: "settings-auto-features", prop: "auto_convert_features" },
             { id: "settings-auto-pmg", prop: "auto_convert_pmg" },

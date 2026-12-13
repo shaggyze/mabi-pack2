@@ -9,6 +9,21 @@
   <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;500;700&family=Orbitron:wght@400;700;900&display=swap" rel="stylesheet">
   <style>html,body{background:#0a111a;color:#fff}</style>
   <link rel="stylesheet" href="/src/styles.css" />
+<style>
+/* Hook validation: green when the command resolves, orange when it will not run. */
+.hook-status { font-size: 11px; line-height: 1.45; margin-top: 4px; }
+.hook-status:empty { display: none; }
+.hook-status.ok { color: var(--green, #4ade80); }
+.hook-status.warn { color: var(--accent-warn, #f59e0b); }
+/* Launcher-tab errors are also in the console: let the red box fade out. */
+#launcher-launch-result { transition: opacity 0.6s ease; }
+#launcher-launch-result.fading { opacity: 0; }
+/* Profile editor: a missing required field is outlined, not just mentioned in the log. */
+input.form-input.invalid { border-color: #f87171 !important; box-shadow: 0 0 0 1px #f87171; }
+/* The isolated Nexon login window has its own tab in the Browser strip. */
+.browser-tab.nexon-login-tab { border: 1px solid var(--accent-cyan, #22d3ee); }
+.browser-tab.nexon-login-tab:not(.active):hover { cursor: pointer; }
+</style>
   <script>
     // The saved theme and its background, before the first paint (app.ts stores both).
     var savedTheme = "sky-dark", savedBg = "";
@@ -291,11 +306,17 @@
                 <span id="btn-launcher-login-text" data-i18n="btn_launcher_login_nexon">Log in with Nexon</span>
               </button>
               <span id="launcher-login-hint" class="launcher-field-hint" data-i18n="launcher_login_hint">Sign in through Nexon's own login window.</span>
+              <button class="tab-btn hidden" id="btn-launcher-open-nexon" data-i18n="btn_open_nexon_launcher">Open Nexon Launcher</button>
             </div>
             <input type="hidden" id="launcher-client-dir" />
-            <button class="tab-btn primary launcher-launch-big" id="btn-launcher-launch">
-              <span id="btn-launcher-launch-text">Launch Mabinogi</span>
-            </button>
+            <div class="input-row">
+              <button class="tab-btn primary launcher-launch-big" id="btn-launcher-launch" style="flex:1">
+                <span id="btn-launcher-launch-text">Launch Mabinogi</span>
+              </button>
+              <button class="tab-btn launcher-launch-big" id="btn-launcher-launch-all" data-tooltip="tooltip_launcher_launch_all">
+                <span data-i18n="btn_launcher_launch_all">Launch All</span>
+              </button>
+            </div>
             <div id="launcher-launch-result" class="hidden"></div>
           </div>
         </div>
@@ -591,7 +612,7 @@
             </div>
             <div class="mods-methods-bar" id="mods-methods-bar">
               <span class="mods-methods-label" data-i18n="mods_install_methods">Install methods</span>
-              <label class="mods-method-pill" data-tooltip="tooltip_mods_method_data">
+              <label class="mods-method-pill" id="mod-method-data-pill" style="display:none" data-tooltip="tooltip_mods_method_data">
                 <span class="switch switch-sm"><input type="checkbox" id="mod-method-data" /><span class="slider"></span></span>
                 <span data-i18n="mods_method_data">data/ folder</span>
               </label>
@@ -603,9 +624,13 @@
                 <span class="switch switch-sm"><input type="checkbox" id="mod-method-pack" /><span class="slider"></span></span>
                 <span data-i18n="mods_method_pack">.pack (package/)</span>
               </label>
-              <label class="mods-method-pill" data-tooltip="tooltip_mods_method_mod_files">
+              <label class="mods-method-pill" id="mod-method-mod-files-pill" style="display:none" data-tooltip="tooltip_mods_method_mod_files">
                 <span class="switch switch-sm"><input type="checkbox" id="mod-method-mod-files" checked /><span class="slider"></span></span>
                 <span data-i18n="mods_method_mod_files">/mods/*.mod</span>
+              </label>
+              <label class="mods-method-pill" id="mod-method-nps64-pill" style="display:none" data-tooltip="tooltip_mods_method_nps64">
+                <span class="switch switch-sm"><input type="checkbox" id="mod-method-nps64" /><span class="slider"></span></span>
+                <span id="mod-method-nps64-label">nps64.dll</span>
               </label>
               <span id="mods-profile-target" class="mods-profile-target"></span>
             </div>
@@ -923,7 +948,13 @@
             <h4 style="margin:0 0 10px 0;" id="label_launch_mode" data-i18n="label_launch_mode">Launch Mode</h4>
             <div class="sys-stat" data-tooltip="tooltip_launcher_auto_launch">
               <span data-i18n="label_launcher_auto_launch">Launch the game after the startup updates</span>
-              <label class="switch"><input type="checkbox" id="settings-launcher-auto-launch"><span class="slider"></span></label>
+              <div style="display:flex; align-items:center; gap:12px;">
+                <label class="switch"><input type="checkbox" id="settings-launcher-auto-launch"><span class="slider"></span></label>
+                <div id="settings-launcher-auto-launch-all-wrap" class="hidden" style="display:flex; align-items:center; gap:8px;">
+                  <span style="font-size:12px; white-space:nowrap;" data-i18n="btn_launcher_launch_all">Launch All</span>
+                  <label class="switch"><input type="checkbox" id="settings-launcher-auto-launch-all"><span class="slider"></span></label>
+                </div>
+              </div>
             </div>
             <div class="sys-stat" data-tooltip="tooltip_launcher_minimize_on_launch">
               <span data-i18n="label_launcher_minimize_on_launch">Minimize mabi-patcher to tray on Launch</span>
@@ -949,10 +980,12 @@
             <div class="form-group" style="margin-top:4px">
               <label style="font-size:0.8rem;color:var(--text-muted)" id="label_pre_launch_cmd" data-i18n="label_pre_launch_cmd">Before Launch</label>
               <textarea id="pre-launch-cmd" class="form-input" rows="2" style="font-family:monospace;font-size:0.78rem;resize:vertical" placeholder="(command to run before starting client)" data-i18n-placeholder="ph_pre_launch_cmd"></textarea>
+              <div class="hook-status" id="hook-status-pre-launch"></div>
             </div>
             <div class="form-group" style="margin-top:4px">
               <label style="font-size:0.8rem;color:var(--text-muted)" id="label_post_launch_cmd" data-i18n="label_post_launch_cmd">After Launch</label>
               <textarea id="post-launch-cmd" class="form-input" rows="2" style="font-family:monospace;font-size:0.78rem;resize:vertical" placeholder="(command to run after client starts)" data-i18n-placeholder="ph_post_launch_cmd"></textarea>
+              <div class="hook-status" id="hook-status-post-launch"></div>
             </div>
             <hr style="border:0;border-top:1px solid var(--border-glass);margin:12px 0;">
             <h4 style="margin:0 0 10px 0;" data-i18n="set_login_auth">Login & Auth</h4>
@@ -1091,10 +1124,12 @@
             <div class="form-group" style="margin-top:4px">
               <label style="font-size:0.8rem;color:var(--text-muted)" id="label_pre_patch_cmd" data-i18n="label_pre_patch_cmd">Before Patch</label>
               <textarea id="pre-patch-cmd" class="form-input" rows="2" style="font-family:monospace;font-size:0.78rem;resize:vertical" placeholder="(command to run before patching)" data-i18n-placeholder="ph_pre_patch_cmd"></textarea>
+              <div class="hook-status" id="hook-status-pre-patch"></div>
             </div>
             <div class="form-group" style="margin-top:4px">
               <label style="font-size:0.8rem;color:var(--text-muted)" id="label_post_patch_cmd" data-i18n="label_post_patch_cmd">After Patch</label>
               <textarea id="post-patch-cmd" class="form-input" rows="2" style="font-family:monospace;font-size:0.78rem;resize:vertical" placeholder="(command to run after patching)" data-i18n-placeholder="ph_post_patch_cmd"></textarea>
+              <div class="hook-status" id="hook-status-post-patch"></div>
             </div>
           </div>
         </div>

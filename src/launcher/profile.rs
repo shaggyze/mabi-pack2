@@ -21,6 +21,12 @@ pub struct Profile {
     pub name: String,
     /// Nexon email address.
     pub email: String,
+    /// Fingerprint of the Nexon account this profile belongs to (the NexonUserID
+    /// cookie, stored as `NexonSession::hashed_user_id`). Lets the launcher spot a
+    /// session that belongs to a different account instead of silently overwriting
+    /// one profile with another. Empty = unknown (older profiles).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account_id: String,
     /// NxLSession cookie — empty if not remembered.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session_token: String,
@@ -82,6 +88,7 @@ impl Profile {
             id: new_uuid(),
             name: name.to_string(),
             email: email.to_string(),
+            account_id: String::new(),
             session_token: String::new(),
             session_expires_at: 0,
             session_started_at: 0,
@@ -129,6 +136,11 @@ impl Profile {
     /// in-place refresh is used if one happened, else the stored expiry is kept.
     pub fn apply_session(&mut self, session: &crate::launcher::auth::NexonSession, expires_in_secs: i32, now: u64) {
         self.session_token = session.session_token.clone();
+        // Remember which account this session belongs to, so a later login can
+        // never be written into the wrong profile.
+        if !session.hashed_user_id.is_empty() {
+            self.account_id = session.hashed_user_id.clone();
+        }
         let expires_in_secs = if expires_in_secs > 0 {
             expires_in_secs
         } else {
@@ -151,6 +163,37 @@ impl Profile {
             // Allow a 60-second grace window for clock skew
             self.session_expires_at == 0 || self.session_expires_at > now.saturating_sub(60)
         }
+    }
+
+    /// The Nexon account this profile's session belongs to: the stored
+    /// `account_id`, else the fingerprint carried by the full session.
+    pub fn account_fingerprint(&self) -> String {
+        if !self.account_id.is_empty() {
+            return self.account_id.clone();
+        }
+        self.session.as_ref().map(|s| s.hashed_user_id.clone()).unwrap_or_default()
+    }
+
+    /// Whether `session` belongs to a *different* account than this profile's.
+    /// Unknown on either side is never a mismatch (older profiles carry no id).
+    pub fn session_belongs_to_other_account(&self, session: &crate::launcher::auth::NexonSession) -> bool {
+        let mine = self.account_fingerprint();
+        !mine.is_empty() && !session.hashed_user_id.is_empty() && mine != session.hashed_user_id
+    }
+
+    /// Repair state older builds left behind: mixed path separators in
+    /// `client_dir` (e.g. `C:\Nexon/Library/mabinogi\appdata`), which made the
+    /// launcher unable to find Client.exe. The bad value was loaded from disk and
+    /// written straight back on every save, which is why clearing a cache never
+    /// helped. Never deletes or recreates a profile. Returns true when it changed.
+    pub fn normalize(&mut self) -> bool {
+        let fixed = crate::launcher::paths::normalize_path(&self.client_dir);
+        if fixed != self.client_dir {
+            log::info!("[Profile] Repaired client_dir '{}' -> '{}'", self.client_dir, fixed);
+            self.client_dir = fixed;
+            return true;
+        }
+        false
     }
 
     /// External launcher this profile was imported from, if any.
@@ -239,6 +282,12 @@ impl ProfileStore {
         }
 
         let mut store = store.unwrap_or_default();
+        // Self-repair first: a mixed-separator client_dir is why the game could not
+        // be found and why resetting caches never helped.
+        let mut repaired = false;
+        for p in &mut store.profiles {
+            repaired |= p.normalize();
+        }
         // Keychain-backed sessions: hydrate secrets out of the OS store, and
         // transparently migrate any plaintext tokens still sitting in the file.
         let mut has_plaintext = false;
@@ -255,7 +304,25 @@ impl ProfileStore {
                 }
             }
         }
-        if recovered_from_backup || has_plaintext {
+        if use_keystore {
+            // A profile can carry a session expiry with no token at all: the
+            // keychain entry is gone (Windows credential reset, profile copied to
+            // another machine, keystore failure). Reporting it as "signed in" makes
+            // every launch fail with no way out, so treat it as signed out and let
+            // auto-login/re-login run.
+            for p in &mut store.profiles {
+                if p.session_token.is_empty() && p.session.is_none() && p.session_expires_at != 0 {
+                    log::warn!(
+                        "[Profile] '{}' kept a session expiry but no stored token; treating it as signed out",
+                        p.name
+                    );
+                    p.session_expires_at = 0;
+                    p.session_started_at = 0;
+                    repaired = true;
+                }
+            }
+        }
+        if recovered_from_backup || has_plaintext || repaired {
             // Restore recovered backup (or rewrite after migrating plaintext secrets).
             // Non-fatal if the rewrite fails (in-memory store is already usable).
             let _ = store.write_file_to(path, use_keystore);
@@ -370,7 +437,10 @@ pub fn list_profiles() -> Result<Vec<ProfileSummary>> {
 }
 
 /// Create or update a profile. Returns the profile ID.
-pub fn save_profile(profile: Profile) -> Result<String> {
+pub fn save_profile(mut profile: Profile) -> Result<String> {
+    // Whatever the GUI or CLI handed us, store a canonical path
+    // (C:\Nexon\Library\mabinogi\appdata), never a mixed-separator one.
+    profile.normalize();
     let mut store = ProfileStore::load()?;
     let id = profile.id.clone();
     store.upsert(profile);
@@ -456,6 +526,9 @@ pub struct ProfileSummary {
     pub id: String,
     pub name: String,
     pub email: String,
+    /// Nexon account fingerprint (NexonUserID); empty = unknown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account_id: String,
     pub client_dir: String,
     pub auto_login: bool,
     pub has_session: bool,
@@ -486,6 +559,7 @@ impl From<&Profile> for ProfileSummary {
             id: p.id.clone(),
             name: p.name.clone(),
             email: p.email.clone(),
+            account_id: p.account_fingerprint(),
             client_dir: p.client_dir.clone(),
             auto_login: p.auto_login,
             has_session: !p.session_token.is_empty(),
@@ -840,5 +914,63 @@ mod tests {
         assert_eq!(reloaded.profiles[0].name, "Recovered");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+
+#[cfg(test)]
+mod repair_and_account_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_separator_client_dir_is_repaired() {
+        let mut p = Profile::new("main", "");
+        p.client_dir = r"C:\Nexon/Library/mabinogi\appdata".to_string();
+        assert!(p.normalize(), "a mixed-separator path must be rewritten");
+        assert_eq!(p.client_dir, r"C:\Nexon\Library\mabinogi\appdata");
+        assert!(!p.normalize(), "an already clean path is left alone");
+    }
+
+    #[test]
+    fn clean_and_empty_paths_are_untouched() {
+        let mut p = Profile::new("main", "");
+        p.client_dir = r"C:\Nexon\Library\mabinogi\appdata".to_string();
+        assert!(!p.normalize());
+        p.client_dir = String::new();
+        assert!(!p.normalize());
+        assert!(p.client_dir.is_empty());
+    }
+
+    #[test]
+    fn session_of_another_account_is_detected() {
+        let mut p = Profile::new("main", "");
+        p.account_id = "account-a".to_string();
+        let mine = crate::launcher::auth::NexonSession { hashed_user_id: "account-a".into(), ..Default::default() };
+        let other = crate::launcher::auth::NexonSession { hashed_user_id: "account-b".into(), ..Default::default() };
+        let unknown = crate::launcher::auth::NexonSession::default();
+        assert!(!p.session_belongs_to_other_account(&mine));
+        assert!(p.session_belongs_to_other_account(&other));
+        assert!(!p.session_belongs_to_other_account(&unknown), "an unknown fingerprint is never a mismatch");
+    }
+
+    #[test]
+    fn a_profile_without_account_id_never_blocks_a_session() {
+        let p = Profile::new("legacy", "");
+        let other = crate::launcher::auth::NexonSession { hashed_user_id: "account-b".into(), ..Default::default() };
+        assert_eq!(p.account_fingerprint(), "");
+        assert!(!p.session_belongs_to_other_account(&other));
+    }
+
+    #[test]
+    fn apply_session_learns_the_account() {
+        let mut p = Profile::new("main", "");
+        let s = crate::launcher::auth::NexonSession {
+            session_token: "nxl".into(),
+            hashed_user_id: "account-a".into(),
+            ..Default::default()
+        };
+        p.apply_session(&s, 60, unix_now());
+        assert_eq!(p.account_id, "account-a");
+        assert_eq!(p.account_fingerprint(), "account-a");
     }
 }

@@ -84,6 +84,20 @@ pub fn github_file_url(commit: &str, path: &str) -> String {
     format!("https://raw.githubusercontent.com/shaggyze/uotiara/{}/{}", commit, enc)
 }
 
+fn shared_github_client() -> Result<&'static reqwest::blocking::Client> {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let c = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .pool_max_idle_per_host(16)
+        .user_agent("mabi-patcher")
+        .build()?;
+    let _ = CLIENT.set(c);
+    Ok(CLIENT.get().unwrap())
+}
+
 /// Build one catalog revision without the website: download every file from
 /// GitHub at `commit`, check its sha256, and pack them into `dest` (`.it` with
 /// `salt`, or a legacy `.pack` with `pack_version`). Revisions that delete game
@@ -97,23 +111,46 @@ pub fn build_from_github(commit: &str, files: &[CatalogFile], dest: &std::path::
     let tmp = std::env::temp_dir().join(format!("mabi-patcher-mod-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
     let result = (|| -> Result<()> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
-            .user_agent("mabi-patcher")
-            .build()?;
-        for f in files {
-            let rel = f.path.trim_start_matches(['/', '\\']).replace('\\', "/");
-            anyhow::ensure!(!rel.split('/').any(|s| s == ".." || s.is_empty()) && rel.starts_with("data/"),
-                "unsafe path in catalog: {}", f.path);
-            let bytes = client.get(github_file_url(commit, &rel)).send()?.error_for_status()
-                .map_err(|e| anyhow::anyhow!("{}: {}", rel, e))?.bytes()?;
-            if !f.sha256.is_empty() {
-                let got = format!("{:x}", Sha256::digest(&bytes));
-                anyhow::ensure!(got.eq_ignore_ascii_case(&f.sha256), "{}: sha256 mismatch (got {}, catalog {})", rel, got, f.sha256);
+        let client = shared_github_client()?;
+        let workers = files.len().clamp(1, 6);
+        let idx = std::sync::atomic::AtomicUsize::new(0);
+        let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        if first_err.lock().unwrap().is_some() { break; }
+                        let i = idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= files.len() { break; }
+                        let f = &files[i];
+                        let res = (|| -> Result<()> {
+                            let rel = f.path.trim_start_matches(['/', '\\']).replace('\\', "/");
+                            anyhow::ensure!(!rel.split('/').any(|s| s == ".." || s.is_empty()) && rel.starts_with("data/"),
+                                "unsafe path in catalog: {}", f.path);
+                            let bytes = client.get(github_file_url(commit, &rel)).send()?.error_for_status()
+                                .map_err(|e| anyhow::anyhow!("{}: {}", rel, e))?.bytes()?;
+                            if !f.sha256.is_empty() {
+                                let got = format!("{:x}", Sha256::digest(&bytes));
+                                anyhow::ensure!(got.eq_ignore_ascii_case(&f.sha256), "{}: sha256 mismatch (got {}, catalog {})", rel, got, f.sha256);
+                            }
+                            let out = tmp.join(&rel);
+                            if let Some(parent) = out.parent() {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                            std::fs::write(&out, &bytes)?;
+                            Ok(())
+                        })();
+                        if let Err(e) = res {
+                            let mut g = first_err.lock().unwrap();
+                            if g.is_none() { *g = Some(e); }
+                            break;
+                        }
+                    }
+                });
             }
-            let out = tmp.join(&rel);
-            std::fs::create_dir_all(out.parent().unwrap())?;
-            std::fs::write(&out, &bytes)?;
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
         }
         if let Some(parent) = dest.parent() { std::fs::create_dir_all(parent)?; }
         // The .it header offset is derived from the file name: pack under the final name.

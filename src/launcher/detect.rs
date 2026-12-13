@@ -49,6 +49,10 @@ pub fn find_all_game_exes() -> Vec<PathBuf> {
 
 /// Client.exe in an install folder: under appdata/ or directly.
 pub fn exe_in_dir(dir: &Path) -> Option<PathBuf> {
+    // Install paths come from JSON (`C:/…`), the registry and the UI, so clean
+    // them before touching the disk.
+    let normalized = crate::launcher::paths::normalize_path(&dir.to_string_lossy());
+    let dir = if normalized.is_empty() { dir.to_path_buf() } else { PathBuf::from(normalized) };
     ["appdata/Client.exe", "Client.exe"].iter().map(|s| dir.join(s)).find(|p| p.is_file())
 }
 
@@ -57,7 +61,9 @@ fn from_nexon_config() -> Option<PathBuf> {
     let text = std::fs::read_to_string(Path::new(&appdata).join("Nexon Launcher").join("appconfig.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     let app = &v["installedApps"][PRODUCT_ID];
-    let exe = Path::new(app["installPath"].as_str()?).join(app["exePath"].as_str()?);
+    let joined = Path::new(app["installPath"].as_str()?).join(app["exePath"].as_str()?);
+    let normalized = crate::launcher::paths::normalize_path(&joined.to_string_lossy());
+    let exe = PathBuf::from(normalized);
     exe.is_file().then_some(exe)
 }
 
@@ -76,6 +82,7 @@ fn from_uninstall() -> Option<PathBuf> {
                     continue;
                 }
                 let loc: String = sub.get_value("InstallLocation").unwrap_or_default();
+                let loc = crate::launcher::paths::normalize_path(&loc);
                 if let Some(exe) = exe_in_dir(Path::new(&loc)) {
                     return Some(exe);
                 }

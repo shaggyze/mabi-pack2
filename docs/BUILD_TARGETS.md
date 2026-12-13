@@ -1,0 +1,34 @@
+# Build targets
+
+One source tree, several artefacts. Which crate you build decides what you get:
+
+| target | command | artefact |
+|---|---|---|
+| Windows GUI | `build-windows.bat [skip-install] [nobundle] [nopause]` | `mabi-patcher.exe` + installers (`gui/src-tauri` crate) |
+| Linux CLI | `./build-linux.sh` | `release/mabi-patcher-linux-x86_64` (root crate) |
+| Linux GUI | `./build-linux.sh` | `release/mabi-patcher-gui-linux-x86_64` (needs `--features tauri/custom-protocol`) |
+| Wine hand-off pair | `./build-wine.sh` | native Linux CLI **plus** `mabi-patcher.exe` (msvc via cargo-xwin) - keep both together |
+| Windows CLI via mingw | `./build-mingw.sh` | `release/mabi-patcher-win-mingw-x86_64.exe` |
+| Run under Wine | `./run-wine.sh <args>` | applies the vcruntime/msvcp/dbghelp native overrides first |
+| Run under Proton | `PROTON_DIR=... ./run-proton.sh <args>` | uses Proton's wine with a private compat data path |
+| Run under Lutris | `./run-lutris.sh <args>` | uses the WINEPREFIX/LUTRIS_WINE Lutris exports |
+
+## Why the binaries differ in size
+
+They are different crates with different profiles:
+
+* root `Cargo.toml`: `opt-level = 3, lto = true, codegen-units = 1, panic = "abort", strip = true`
+  -> the **CLI** (`mabi-patcher`, ~33 MB: archive tools, NXL patcher, launcher, Wine hand-off).
+* `gui/src-tauri/Cargo.toml`: `opt-level = 3, lto = false, codegen-units = 16, panic = "abort"`, **no strip**
+  -> the **GUI** (~20 MB). Adding `strip = true` there would shrink it further; leaving LTO off keeps
+  GUI builds fast.
+
+So a 33 MB extensionless Linux binary next to a 20 MB `mabi-patcher.exe` is expected - they are the CLI
+and the GUI, not two builds of the same thing.
+
+## Notes
+
+* Every launcher/patcher fix lives in the shared `src/launcher/*` core, so rebuilding any target picks
+  them all up - there is no per-platform patch list to maintain.
+* `gui/dist` must be rebuilt (`npm run build`) before the Linux GUI, because the Linux Tauri build
+  bundles `dist` at compile time via `tauri/custom-protocol`.

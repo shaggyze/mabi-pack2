@@ -22,6 +22,11 @@
 /// Env var and command-line flag naming the ticket mapping (see the crate docs).
 pub const TICKET_MAP_ENV: &str = "MABI_PATCHER_TICKET_MAP";
 pub const TICKET_MAP_ARG: &str = "--mabi-map";
+/// Env var naming the session-long ticket *file*: the fallback for a late or
+/// second `init`, when the one-shot mapping is already consumed.
+pub const TICKET_FILE_ENV: &str = "MABI_PATCHER_TICKET_FILE";
+/// Client.exe argument carrying that file's path (elevated starts lose the env).
+pub const TICKET_FILE_ARG: &str = "--mabi-ticket-file";
 const TICKET_MAP_PREFIX: &str = r"Local\mabi-patcher.ticket.";
 pub const TICKET_MAP_CAPACITY: usize = 4096;
 pub const TICKET_MAP_MAGIC: u32 = u32::from_le_bytes(*b"MPT1");
@@ -53,6 +58,23 @@ pub fn map_name_from_command_line(cmdline: &str) -> Option<&str> {
         }
     }
     None
+}
+
+/// The ticket file path from a `--mabi-ticket-file <path>` pair in a command line.
+/// A path may contain spaces, so a quoted value is taken up to its closing quote;
+/// only the shape is checked here, the file itself is validated when it is read.
+pub fn ticket_file_from_command_line(cmdline: &str) -> Option<String> {
+    let idx = cmdline.find(TICKET_FILE_ARG)?;
+    // The token has to start a word, not sit inside another argument.
+    if idx > 0 && !cmdline[..idx].ends_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = cmdline[idx + TICKET_FILE_ARG.len()..].trim_start();
+    let value = match rest.strip_prefix('"') {
+        Some(quoted) => &quoted[..quoted.find('"')?],
+        None => rest.split_whitespace().next()?,
+    };
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 /// The ticket in a mapping view, if the view holds a valid one.
@@ -126,7 +148,7 @@ pub mod imp {
     /// The mapping name: env var first (then cleared so nothing the game starts
     /// inherits it), else the command-line fallback.
     fn mapping_name() -> Option<(String, &'static str)> {
-        use winapi::um::processenv::{GetCommandLineW, SetEnvironmentVariableW};
+        use winapi::um::processenv::SetEnvironmentVariableW;
         let from_env = std::env::var(TICKET_MAP_ENV).ok();
         if from_env.is_some() {
             unsafe { SetEnvironmentVariableW(wide_z(TICKET_MAP_ENV).as_ptr(), std::ptr::null()) };
@@ -134,7 +156,14 @@ pub mod imp {
         if let Some(n) = from_env.filter(|n| is_ticket_map_name(n)) {
             return Some((n, "env"));
         }
-        let cl = unsafe {
+        let cl = command_line()?;
+        map_name_from_command_line(&cl).map(|n| (n.to_string(), "command line"))
+    }
+
+    /// The raw command line, or None when it cannot be read.
+    fn command_line() -> Option<String> {
+        use winapi::um::processenv::GetCommandLineW;
+        unsafe {
             let p = GetCommandLineW();
             if p.is_null() {
                 return None;
@@ -143,9 +172,61 @@ pub mod imp {
             while *p.add(len) != 0 {
                 len += 1;
             }
-            String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+            Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)))
+        }
+    }
+
+    /// The ticket file path: env var first (never cleared, so a late init still
+    /// finds it), else the command-line fallback.
+    fn ticket_file() -> Option<(String, &'static str)> {
+        if let Ok(p) = std::env::var(TICKET_FILE_ENV) {
+            if !p.is_empty() {
+                return Some((p, "env"));
+            }
+        }
+        command_line().and_then(|cl| ticket_file_from_command_line(&cl)).map(|p| (p, "command line"))
+    }
+
+    /// Read the ticket from the session-long file. Unlike the mapping it is NOT
+    /// deleted and the env var is NOT cleared: a second or late init must still be
+    /// able to read it.
+    fn read_ticket_file(path: &str) -> Option<String> {
+        use std::io::Read;
+        let mut f = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                log(&format!("init: ticket file not readable ({})", e));
+                return None;
+            }
         };
-        map_name_from_command_line(&cl).map(|n| (n.to_string(), "command line"))
+        let mut buf = vec![0u8; TICKET_MAP_CAPACITY];
+        let mut len = 0usize;
+        while len < buf.len() {
+            match f.read(&mut buf[len..]) {
+                Ok(0) => break,
+                Ok(n) => len += n,
+                Err(e) => {
+                    log(&format!("init: ticket file read failed ({})", e));
+                    for b in buf.iter_mut() {
+                        unsafe { std::ptr::write_volatile(b, 0) };
+                    }
+                    return None;
+                }
+            }
+        }
+        let ticket = if len >= 8 { decode_ticket(&buf[..len]) } else { None };
+        for b in buf.iter_mut() {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        ticket
+    }
+
+    /// Install `t` as the in-memory ticket, wiping the plaintext afterwards.
+    fn store_ticket(st: &mut State, t: String) {
+        wipe_u16(&mut st.ticket);
+        st.ticket = wide(&t);
+        st.ok = !st.ticket.is_empty();
+        wipe_string(t);
     }
 
     /// Read the ticket from the mapping, then zero the mapping (one-shot).
@@ -207,30 +288,54 @@ pub mod imp {
         let pid = if param == 0 || param > 0xFFFF { 10200 } else { param };
         st.product_id = wide(&pid.to_string());
 
-        let Some((name, source)) = mapping_name() else {
-            log("init: no ticket mapping name (env or command line)");
-            return if st.ok { 0 } else { -1 };
-        };
-        match read_mapping(&name) {
-            Some(t) => {
-                wipe_u16(&mut st.ticket);
-                st.ticket = wide(&t);
-                wipe_string(t);
-                st.ok = !st.ticket.is_empty();
-                log(&format!("init: ticket loaded (mapping from {})", source));
+        // 1. The one-shot mapping: the primary hand-off. Its name can be missing on
+        //    a late or second init (the first init clears the env var), which is why
+        //    the session-long file below exists.
+        let mut ready_name: Option<String> = None;
+        match mapping_name() {
+            Some((name, source)) => {
+                ready_name = Some(name.clone());
+                match read_mapping(&name) {
+                    Some(t) => {
+                        store_ticket(&mut st, t);
+                        log(&format!("init: ticket loaded (mapping from {})", source));
+                    }
+                    // Already initialised by an earlier call: keep that ticket.
+                    None if st.ok => log("init: mapping already consumed; keeping the loaded ticket"),
+                    None => log("init: no valid ticket in the mapping"),
+                }
             }
-            // Already initialised by an earlier call: keep that ticket.
-            None if st.ok => log("init: mapping already consumed; keeping the loaded ticket"),
-            None => {
-                log("init: no valid ticket in the mapping");
-                return -1;
+            None => log("init: no ticket mapping name (env or command line)"),
+        }
+
+        // 2. The session-long ticket file: redundancy for exactly those cases. It is
+        //    never deleted and its env var is never cleared, so it keeps working after
+        //    the one-shot mapping has been consumed or closed.
+        if !st.ok {
+            match ticket_file() {
+                Some((path, source)) => match read_ticket_file(&path) {
+                    Some(t) => {
+                        store_ticket(&mut st, t);
+                        log(&format!("init: ticket loaded (file from {})", source));
+                    }
+                    None => log("init: no valid ticket in the ticket file"),
+                },
+                None => log("init: no ticket file path (env or command line)"),
             }
         }
+
+        let ok = st.ok;
         drop(st);
-        if !signal_ready(&name) {
-            log("init: ready event not found");
+        if ok {
+            if let Some(name) = ready_name {
+                if !signal_ready(&name) {
+                    log("init: ready event not found");
+                }
+            }
+            0
+        } else {
+            -1
         }
-        0
     }
 
     extern "system" fn shim_close() {
@@ -301,6 +406,23 @@ mod tests {
         assert_eq!(map_name_from_command_line("Client.exe /P:abc"), None);
         assert_eq!(map_name_from_command_line("Client.exe --mabi-map"), None);
         assert_eq!(map_name_from_command_line(r"Client.exe --mabi-map Local\other"), None);
+    }
+
+    #[test]
+    fn ticket_file_from_command_line_parses() {
+        let cl = r#""C:\Mabi\Client.exe" /P:abc --mabi-ticket-file "C:\Users\A B\ticket.{01234567-89AB-CDEF-0123-456789ABCDEF}.bin""#;
+        assert_eq!(
+            ticket_file_from_command_line(cl).as_deref(),
+            Some(r"C:\Users\A B\ticket.{01234567-89AB-CDEF-0123-456789ABCDEF}.bin")
+        );
+        assert_eq!(
+            ticket_file_from_command_line(r"C:\x.exe --mabi-ticket-file C:\t.bin").as_deref(),
+            Some(r"C:\t.bin")
+        );
+        assert_eq!(ticket_file_from_command_line("Client.exe /P:abc"), None, "absent");
+        assert_eq!(ticket_file_from_command_line("Client.exe --mabi-ticket-file"), None, "no value");
+        assert_eq!(ticket_file_from_command_line("Client.exe --mabi-ticket-file \"\""), None, "empty value");
+        assert_eq!(ticket_file_from_command_line("x--mabi-ticket-file C:\t.bin"), None, "not a token");
     }
 
     #[test]

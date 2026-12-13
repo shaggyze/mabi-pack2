@@ -241,6 +241,10 @@ struct Config {
     #[serde(default)]
     launcher_auto_launch: bool,
 
+    /// Startup: launch all logged-in profiles when auto-launch is enabled.
+    #[serde(default)]
+    launcher_auto_launch_all: bool,
+
     /// Hide the window to the tray once the game has launched.
     #[serde(default)]
     launcher_minimize_on_launch: bool,
@@ -464,6 +468,7 @@ impl Default for Config {
             app_auto_update: false,
             mods_auto_update: false,
             launcher_auto_launch: false,
+            launcher_auto_launch_all: false,
             launcher_minimize_on_launch: false,
 
             list_full_sequence: false,
@@ -4398,6 +4403,148 @@ fn get_mods_dir() -> String {
     resolve_mods_dir().to_string_lossy().to_string()
 }
 
+#[derive(Serialize)]
+struct ModCapabilities {
+    nps64_present: bool,
+    nps64_dat_present: bool,
+    nps64_active: bool,
+    nps64_version: Option<String>,
+    has_mod_files: bool,
+    data_folder_mod_enabled: bool,
+}
+
+fn read_nps64_version(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    let _ = f.take(2 * 1024 * 1024).read_to_end(&mut buf);
+    const PREFIX: &[u8] = b"AURYN_NPS64_VER=";
+    let pos = buf.windows(PREFIX.len()).position(|w| w == PREFIX)?;
+    let rest = &buf[pos + PREFIX.len()..];
+    let end = rest.iter().position(|&b| b == 0 || b == b'\r' || b == b'\n' || b == b'"' || b == b' ').unwrap_or(rest.len().min(32));
+    let ver = std::str::from_utf8(&rest[..end]).ok()?.trim();
+    if ver.is_empty() { None } else { Some(ver.to_string()) }
+}
+
+fn mod_enables_data_folder(text: &str) -> bool {
+    // Check [auryn.builtin] enable_usedatafolder = true or [[memory_patches]] use_data_folder enabled = true
+    let mut in_use_data = false;
+    for raw in text.lines() {
+        let s = raw.trim();
+        if s.is_empty() || s.starts_with('#') { continue; }
+        if s == "[[memory_patches]]" || s.starts_with('[') {
+            in_use_data = false;
+            continue;
+        }
+        if let Some((k, v)) = s.split_once('=') {
+            let key = k.trim();
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            if key == "enable_usedatafolder" && (val.eq_ignore_ascii_case("true") || val == "1") {
+                return true;
+            }
+            if key == "name" && val.eq_ignore_ascii_case("use_data_folder") {
+                in_use_data = true;
+            } else if in_use_data && key == "enabled" && (val.eq_ignore_ascii_case("true") || val == "1") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when the current nps64.dll differs from the stock backup in nps64.dat, i.e. the
+/// custom LibLoader/Auryn proxy is installed.
+fn nps64_is_custom(dll: &std::path::Path, dat: &std::path::Path) -> bool {
+    match (std::fs::read(dll), std::fs::read(dat)) {
+        (Ok(cur), Ok(stock)) => cur != stock,
+        _ => false,
+    }
+}
+
+#[tauri::command]
+fn detect_mod_capabilities() -> ModCapabilities {
+    let mods_dir = resolve_mods_dir();
+    let appdata = mods_dir.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| mods_dir.clone());
+    let nps_dll = appdata.join("nps64.dll");
+    let nps_dat = appdata.join("nps64.dat");
+    let nps_auryn_bak = appdata.join("nps64.dll.auryn");
+
+    let nps_dat_present = nps_dat.is_file();
+    // With a stock backup present the honest test is "does the DLL differ from it": asking
+    // is_protected_nps64() alone says yes whenever nps64.dat exists, so the toggle showed
+    // checked right after it had been switched off.
+    let nps_active = nps_dll.is_file()
+        && if nps_dat_present {
+            nps64_is_custom(&nps_dll, &nps_dat)
+        } else {
+            mabi_pack2::launcher::patch::is_protected_nps64(&nps_dll)
+        };
+    let nps_present = nps_active || (nps_dat_present && nps_auryn_bak.is_file());
+    let nps_version = if nps_active {
+        read_nps64_version(&nps_dll)
+    } else if nps_auryn_bak.is_file() {
+        read_nps64_version(&nps_auryn_bak)
+    } else {
+        None
+    };
+
+    let mut has_mod_files = false;
+    let mut data_folder_mod_enabled = false;
+    if let Ok(rd) = std::fs::read_dir(&mods_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("mod")) {
+                has_mod_files = true;
+                if let Ok(txt) = std::fs::read_to_string(&p) {
+                    if mod_enables_data_folder(&txt) {
+                        data_folder_mod_enabled = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    ModCapabilities {
+        nps64_present: nps_present,
+        nps64_dat_present: nps_dat_present,
+        nps64_active: nps_active,
+        nps64_version: nps_version,
+        has_mod_files,
+        data_folder_mod_enabled,
+    }
+}
+
+#[tauri::command]
+fn toggle_nps64_proxy(enable: bool) -> Result<ModCapabilities, String> {
+    let mods_dir = resolve_mods_dir();
+    let appdata = mods_dir.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| mods_dir.clone());
+    let nps_dll = appdata.join("nps64.dll");
+    let nps_dat = appdata.join("nps64.dat");
+    let nps_auryn_bak = appdata.join("nps64.dll.auryn");
+
+    if enable {
+        if nps_auryn_bak.is_file() {
+            if nps_dll.is_file() && !mabi_pack2::launcher::patch::is_protected_nps64(&nps_dll) && !nps_dat.is_file() {
+                std::fs::copy(&nps_dll, &nps_dat).map_err(|e| format!("Failed to backup stock nps64.dll: {}", e))?;
+            }
+            std::fs::copy(&nps_auryn_bak, &nps_dll).map_err(|e| format!("Failed to enable nps64 proxy: {}", e))?;
+        }
+    } else if nps_dll.is_file() {
+        if !nps_dat.is_file() {
+            return Err("Stock nps64.dat not found; refusing to disable nps64.dll proxy without backup.".to_string());
+        }
+        // Only stash the current DLL when it really is the custom one. After a previous
+        // disable the DLL is the stock file again, and copying that over the .auryn backup
+        // would destroy the only copy of the custom loader.
+        if nps64_is_custom(&nps_dll, &nps_dat) {
+            std::fs::copy(&nps_dll, &nps_auryn_bak).map_err(|e| format!("Failed to stash nps64.dll: {}", e))?;
+        }
+        std::fs::copy(&nps_dat, &nps_dll).map_err(|e| format!("Failed to restore stock nps64.dll: {}", e))?;
+    }
+    Ok(detect_mod_capabilities())
+}
+
 
 
 /// Scan the mods/ directory for .mod files and return metadata.
@@ -4588,7 +4735,7 @@ fn web_mods_dir() -> std::path::PathBuf {
 }
 
 /// Website account sync for the owner's own approved (also private) uploads
-/// (src/community_mods.rs). Files go to `mods/community/` next to the exe.
+/// (src/community_mods.rs). Files go straight into the mods folder next to the exe.
 #[tauri::command]
 async fn community_mod_connect(token: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || mabi_pack2::community_mods::connect(&token))
@@ -4766,12 +4913,19 @@ async fn install_web_mod(app: tauri::AppHandle, pack_url: String, id: u32, name:
 /// The website's package for one mod at `revision` (none = latest).
 /// `Ok(None)` = the website wants a signed-in account (HTTP 401/403).
 fn site_build_web_mod(pack_url: &str, id: u32, format: &str, revision: Option<&str>, token: &str) -> Result<Option<Vec<u8>>, String> {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let agent = AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(180))
+            .max_idle_connections(16)
+            .max_idle_connections_per_host(16)
+            .build()
+    });
     let mut body = serde_json::json!({ "selected": [id], "format": format });
     if let Some(rev) = revision.filter(|r| !r.is_empty()) {
         body["versions"] = serde_json::json!({ id.to_string(): rev });
     }
-    let resp = match ureq::post(pack_url)
-        .timeout(std::time::Duration::from_secs(180))
+    let resp = match agent.post(pack_url)
         .set("Content-Type", "application/json")
         .set("Cookie", &format!("mabipatcher_session={}", token))
         .send_string(&body.to_string())
@@ -4795,8 +4949,6 @@ fn site_build_web_mod(pack_url: &str, id: u32, format: &str, revision: Option<&s
 
 fn install_web_mod_blocking(pack_url: String, id: u32, name: String, format: String, version: Option<String>, revision: Option<String>, token: Option<String>, source: Option<serde_json::Value>) -> Result<String, String> {
     if format != "it" && format != "pack" { return Err("format must be 'it' or 'pack'".into()); }
-    // The game-archive merge reads these files: wait for it.
-    let _files = mabi_pack2::game_mods::lock();
 
     if !pack_url.starts_with("https://") && !pack_url.starts_with("http://") {
         return Err("pack URL must be http(s)".into());
@@ -4812,13 +4964,17 @@ fn install_web_mod_blocking(pack_url: String, id: u32, name: String, format: Str
         Some(t) => site_build_web_mod(&pack_url, id, &format, revision.as_deref(), t)?,
         None => None,
     };
+    // Serialize build+swap (the download above stays outside the lock): the frontend runs
+    // up to 12 installs at once, and two installs of the same id would delete each other's
+    // .building-<id> staging folder mid-build.
+    let _files = mabi_pack2::game_mods::lock();
+    let staging = dir.join(format!(".building-{}", id));
     // Build the GitHub copy before touching the old file, so a failure keeps it.
     let built = if site_bytes.is_none() {
         let src = source.ok_or_else(|| "sign in to the website to install this mod version (no GitHub source)".to_string())?;
         let commit = src.get("commit").and_then(|c| c.as_str()).unwrap_or_default().to_string();
         let files: Vec<mabi_pack2::uotiara::CatalogFile> = serde_json::from_value(src.get("files").cloned().unwrap_or_default())
             .map_err(|e| format!("catalog files: {}", e))?;
-        let staging = dir.join(".building");
         let _ = std::fs::remove_dir_all(&staging);
         let out = staging.join(dest.file_name().unwrap());
         mabi_pack2::uotiara::build_from_github(&commit, &files, &out, "})wWb4?-sVGHNoPKpc", 999)
@@ -4840,7 +4996,7 @@ fn install_web_mod_blocking(pack_url: String, id: u32, name: String, format: Str
         (Some(bytes), _) => std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?,
         (None, Some(out)) => {
             std::fs::rename(&out, &dest).or_else(|_| std::fs::copy(&out, &dest).map(|_| ())).map_err(|e| e.to_string())?;
-            let _ = std::fs::remove_dir_all(dir.join(".building"));
+            let _ = std::fs::remove_dir_all(&staging);
         }
         (None, None) => unreachable!(),
     }
@@ -5101,13 +5257,24 @@ async fn clear_nexon_login(app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn reset_login_cache(app: tauri::AppHandle) -> Result<usize, String> {
     use tauri::Manager;
+    if let Some(login_win) = app.get_webview_window("nexon_login") {
+        let _ = login_win.destroy();
+    }
     // get_webview, not get_webview_window: the Browser tab's child webview makes
     // "main" a multi-webview window, which get_webview_window no longer returns.
     let win = app.get_webview("main").ok_or("no main window")?;
     tauri::async_runtime::spawn_blocking(move || {
         let cookies = win.cookies().map(|c| c.len()).unwrap_or(0);
         win.clear_all_browsing_data().map_err(|e| e.to_string())?;
-        log::info!("[Launcher] Reset login cache: cleared browsing data ({} cookie(s))", cookies);
+        let profiles_dir = std::env::var("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join("mabi-patcher")
+            .join("webview_profiles");
+        if profiles_dir.exists() {
+            let _ = std::fs::remove_dir_all(&profiles_dir);
+        }
+        log::info!("[Launcher] Reset login cache: cleared browsing data ({} cookie(s)) and webview_profiles", cookies);
         Ok(cookies)
     })
     .await
@@ -5175,6 +5342,44 @@ const NEXON_LOGIN_INIT_JS: &str = r#"(function () {
   };
 })();"#;
 
+/// Appended to the login init script when the caller knows which account is being
+/// signed in: it fills Nexon's email field (only while it is still empty) so the
+/// user only has to type the password. `__MABI_EMAIL__` is replaced by a JSON
+/// string literal, so the address is escaped properly for JS.
+const NEXON_LOGIN_PREFILL_JS: &str = r#"(function () {
+  var email = __MABI_EMAIL__;
+  if (!email) return;
+  var tries = 0;
+  function fill() {
+    try {
+      var el = document.querySelector(
+        'input[type="email"], input#email, input[name="email"], input[name="Email"], input[autocomplete="username"], input#userId, input[name="userId"], input[type="text"]'
+      );
+      if (!el || el.value) return false;
+      if (el.focus) el.focus();
+      el.value = email;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+  function start() {
+    if (fill()) return;
+    var id = setInterval(function () {
+      tries += 1;
+      if (fill() || tries > 60) clearInterval(id);
+    }, 250);
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', start);
+  } else {
+    start();
+  }
+})();"#;
+
 /// Nexon's device-confirmation / emailed-code pages. The cookies can already look
 /// complete there, but closing the window would abort the verification.
 fn is_nexon_verification_page(url: &str) -> bool {
@@ -5188,19 +5393,158 @@ fn is_nexon_verification_page(url: &str) -> bool {
 /// script above. Cookies are read live from WebView2 every 2 s; NxLSession is used
 /// directly, TpaSession is exchanged, an arenaSid-only login is upgraded.
 fn ensure_not_launcher_imported(profile_id: Option<&str>) -> Result<(), String> {
-    if let Some(id) = profile_id.filter(|s| !s.is_empty()) {
-        if let Ok(store) = mabi_pack2::launcher::profile::ProfileStore::load() {
-            if let Some(p) = store.get(id) {
-                if let Some(src) = p.imported_source() {
-                    return Err(format!(
-                        "Profile '{}' was imported from {} and cannot be overwritten by the in-app login browser. Refresh its session from {} instead.",
-                        p.name, src, src
-                    ));
+    // Doc-only guard. This used to hard-block signing in to an imported profile through
+    // the in-app browser, which left a profile whose foreign launcher is logged out (or
+    // whose session can't be refreshed) with no way to sign in at all.
+    // `launcher_save_profile_session` is the real protection: it refuses to write a
+    // session onto a profile that belongs to a different Nexon account
+    // (Profile::account_id / session_belongs_to_other_account) and relocates it instead,
+    // so a webview login here can never overwrite another account's session.
+    let _ = profile_id;
+    Ok(())
+}
+
+/// Validate a before/after patch or launch hook: does it name a program that can
+/// actually start? The verdict is serialized verbatim
+/// (`{ code, level, program, resolved, detail }`, see paths::HookVerdict); the GUI
+/// localizes `code` and only logs `detail`.
+#[tauri::command]
+fn validate_hook(cmd: String) -> mabi_pack2::launcher::paths::HookVerdict {
+    let verdict = mabi_pack2::launcher::paths::validate_hook_command(&cmd);
+    if !verdict.is_ok() && verdict.code != "empty" {
+        log::info!("[Hooks] {} (program '{}'): {}", verdict.code, verdict.program, verdict.detail);
+    }
+    verdict
+}
+
+/// Likely locations of the official Nexon Launcher, most specific first.
+#[cfg(target_os = "windows")]
+fn nexon_launcher_candidates() -> Vec<std::path::PathBuf> {
+    let env_path = |key: &str| {
+        std::env::var(key).ok().filter(|v| !v.trim().is_empty()).map(std::path::PathBuf::from)
+    };
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    for key in ["PROGRAMFILES", "ProgramW6432", "PROGRAMFILES(X86)", "LOCALAPPDATA", "APPDATA"] {
+        if let Some(p) = env_path(key) {
+            roots.push(p.join("Nexon"));
+        }
+    }
+    for drive in ["C:", "D:", "E:"] {
+        roots.push(std::path::PathBuf::from(format!("{}\\Nexon", drive)));
+    }
+    let dirs = [
+        "Nexon Launcher",
+        "NexonLauncher",
+        "Nexon Launcher\\Nexon Launcher",
+        "Nexon\\Nexon Launcher",
+        "Nexon\\NexonLauncher",
+        "Nexon",
+    ];
+    let names = ["Nexon Launcher.exe", "NexonLauncher.exe", "nexonlauncher.exe", "Nexon Launcher64.exe"];
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    for root in &roots {
+        for dir in dirs {
+            for name in names {
+                let candidate = root.join(dir).join(name);
+                if !out.contains(&candidate) {
+                    out.push(candidate);
                 }
             }
         }
     }
-    Ok(())
+    out
+}
+
+/// Start the official Nexon Launcher so the user can sign in there (or look at
+/// which account is signed in); the normal import path then refreshes this
+/// profile's session from the launcher's cookie store.
+#[tauri::command]
+fn nexon_launcher_open() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        for exe in nexon_launcher_candidates() {
+            if !exe.is_file() {
+                continue;
+            }
+            let mut command = std::process::Command::new(&exe);
+            if let Some(dir) = exe.parent() {
+                command.current_dir(dir);
+            }
+            match command.spawn() {
+                Ok(_) => {
+                    log::info!("[Launcher] Started the Nexon Launcher: {}", exe.display());
+                    return Ok(());
+                }
+                Err(e) => log::warn!("[Launcher] Could not start {}: {}", exe.display(), e),
+            }
+        }
+        log::warn!("[Launcher] The Nexon Launcher was not found in its usual install folders");
+        Err("The Nexon Launcher was not found. Start it manually, sign in there, then use Import.".to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        log::warn!("[Launcher] nexon_launcher_open is only available on Windows");
+        Err("The Nexon Launcher is only available on Windows.".to_string())
+    }
+}
+
+/// Whether the Nexon SDK pipe is usable before a launch: "free" (nobody owns it),
+/// "stale" (an abandoned instance; a launch now creates its own) or "locked" (a
+/// live server owns it, so a launch is refused with an error naming the holder).
+#[tauri::command]
+fn nexon_pipe_status() -> Result<serde_json::Value, String> {
+    use mabi_pack2::launcher::launch::{describe_pipe, probe_pipe, PipeState};
+    let state = match probe_pipe() {
+        PipeState::Free => "free",
+        PipeState::Stale => "stale",
+        PipeState::Locked => "locked",
+    };
+    Ok(serde_json::json!({ "state": state, "detail": describe_pipe() }))
+}
+
+/// Poll mabi-patcher's own WebView2 cookie store for a Nexon sign-in that happened in
+/// the in-app browser tab (the browser webview shares this app's WebView2 profile, so a
+/// normal login there leaves the NxLSession/AToken cookies this reads). Used by the
+/// in-app login flow: open Nexon's page in a browser tab, wait for this to return a
+/// session, then close the tab and switch back to the Launcher tab.
+#[tauri::command]
+async fn nexon_poll_browser_login(profile_id: Option<String>) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use mabi_pack2::launcher::auth;
+        let dev = login_device_id(profile_id.as_deref(), "");
+        match auth::poll_tauri_webview_after_login(&dev) {
+            Ok(Some(session)) => {
+                let expires_in = session.refreshed_expires_in.unwrap_or(0);
+                log::info!(
+                    "[Launcher] In-app browser sign-in detected (tpa={}, expires_in={} s)",
+                    session.tpa,
+                    expires_in
+                );
+                Ok(serde_json::json!({ "session": session, "expiresIn": expires_in }))
+            }
+            Ok(None) => Ok(serde_json::json!({ "session": null })),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Bring the open Nexon login window back to the front (the Browser tab's
+/// "Nexon Login" entry uses this). No window open is not an error.
+#[tauri::command]
+fn nexon_login_focus(app: tauri::AppHandle) -> Result<(), String> {
+    match app.get_webview_window("nexon_login") {
+        Some(window) => {
+            let _ = window.show();
+            let _ = window.unminimize();
+            window.set_focus().map_err(|e| e.to_string())
+        }
+        None => {
+            log::info!("[Launcher] nexon_login_focus: no login window is open");
+            Ok(())
+        }
+    }
 }
 
 #[tauri::command]
@@ -5209,6 +5553,7 @@ async fn nexon_login_webview(
     profile_id: Option<String>,
     title: Option<String>,
     verify_title: Option<String>,
+    email: Option<String>,
 ) -> Result<serde_json::Value, String> {
     use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
     use mabi_pack2::launcher::auth;
@@ -5222,39 +5567,197 @@ async fn nexon_login_webview(
         .chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect::<String>();
-    let profile_data_dir = std::env::var("LOCALAPPDATA")
+    let webview_base = std::env::var("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from("."))
         .join("mabi-patcher")
-        .join("webview_profiles")
-        .join(pid_safe);
+        .join("webview_profiles");
+    if let Ok(entries) = std::fs::read_dir(&webview_base) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name == pid_safe || name.starts_with(&format!("{}_", pid_safe)) {
+                        let _ = std::fs::remove_dir_all(&p);
+                    }
+                }
+            }
+        }
+    }
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let profile_data_dir = webview_base.join(format!("{}_{}", pid_safe, ts_ms));
     let _ = std::fs::create_dir_all(&profile_data_dir);
-    log::info!("[Launcher] Login window using profile data directory: {}", profile_data_dir.display());
+    log::info!("[Launcher] Login window using fresh profile data directory: {}", profile_data_dir.display());
 
-    let window = WebviewWindowBuilder::new(&app, "nexon_login", WebviewUrl::External(NEXON_LOGIN_URL.parse().unwrap()))
+    // Prefill Nexon's email field when the caller knows the account.
+    let init_js = match email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(mail) => {
+            let literal = serde_json::to_string(mail).unwrap_or_else(|_| "\"\"".to_string());
+            format!("{}\n{}", NEXON_LOGIN_INIT_JS, NEXON_LOGIN_PREFILL_JS.replace("__MABI_EMAIL__", &literal))
+        }
+        None => NEXON_LOGIN_INIT_JS.to_string(),
+    };
+
+    // The per-login WebView2 data directory holds a copy of the login cookies, so
+    // it must not outlive the command. Dropping this also tells the GUI (the
+    // browser tab strip) that the login window is gone, whichever way we return.
+    struct LoginDataDir {
+        app: tauri::AppHandle,
+        dir: std::path::PathBuf,
+        opened: bool,
+    }
+    impl Drop for LoginDataDir {
+        fn drop(&mut self) {
+            let app = self.app.clone();
+            let dir = self.dir.clone();
+            let opened = self.opened;
+            // Removing the directory can need a few retries while WebView2 lets
+            // go of its files; never block the async runtime for that.
+            std::thread::spawn(move || {
+                if opened {
+                    let _ = app.emit("nexon-login", serde_json::json!({ "state": "closed" }));
+                }
+                for attempt in 0..10 {
+                    match std::fs::remove_dir_all(&dir) {
+                        Ok(()) => return,
+                        Err(e) => {
+                            if attempt == 9 {
+                                log::warn!(
+                                    "[Launcher] Could not remove the login data directory {}: {}",
+                                    dir.display(),
+                                    e
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            });
+        }
+    }
+    let mut login_data_dir = LoginDataDir {
+        app: app.clone(),
+        dir: profile_data_dir.clone(),
+        opened: false,
+    };
+
+    fn open_in_external_browser(app: &tauri::AppHandle, url: &str) {
+        #[cfg(target_os = "linux")]
+        {
+            match std::process::Command::new("xdg-open").arg(url).spawn() {
+                Ok(_) => return,
+                Err(e) => log::warn!("[Launcher] xdg-open failed ({}), trying opener", e),
+            }
+        }
+        use tauri_plugin_opener::OpenerExt;
+        if let Err(e) = app.opener().open_url(url, None::<&str>) {
+            log::warn!("[Launcher] Could not open the browser: {}", e);
+        }
+    }
+
+    let window = WebviewWindowBuilder::new(&app, "nexon_login", WebviewUrl::External("https://www.nexon.com/robots.txt".parse().unwrap()))
         .title(title.as_deref().unwrap_or("Nexon Login"))
         .data_directory(profile_data_dir)
         .inner_size(500.0, 800.0)
+        // The sign-in window must never hide behind the launcher (that is exactly how it
+        // looked "not opened"): keep it above other windows, centred, and focused.
+        .always_on_top(true)
+        .center()
         .resizable(true)
         .user_agent(auth::USER_AGENT)
-        .initialization_script(NEXON_LOGIN_INIT_JS)
+        .initialization_script(&init_js)
         // Social login and support links open in the default browser; the login
         // page keeps polling Nexon and finishes in this window.
         .on_new_window({
             let app = app.clone();
             move |url, _| {
-                use tauri_plugin_opener::OpenerExt;
                 if matches!(url.scheme(), "http" | "https") {
-                    log::info!("[Launcher] Opening {} in the default browser", url.host_str().unwrap_or(""));
-                    if let Err(e) = app.opener().open_url(url.as_str(), None::<&str>) {
-                        log::warn!("[Launcher] Could not open the browser: {}", e);
-                    }
+                    log::info!("[Launcher] Opening {} in the default browser (new window)", url.host_str().unwrap_or(""));
+                    open_in_external_browser(&app, url.as_str());
                 }
                 tauri::webview::NewWindowResponse::Deny
             }
         })
+        // Same-window navigations are deliberately NOT redirected: Nexon's SSO may run
+        // as an in-window redirect chain, and an external browser cannot hand the
+        // resulting cookies back to this webview (the login would then never finish).
+        // Only real popups (on_new_window) go to the default browser.
         .build()
         .map_err(|e| e.to_string())?;
+
+    login_data_dir.opened = true;
+    // A separate window can open behind the launcher: raise and focus it, then tell the
+    // UI (which switches to the Browser tab and shows the "Nexon Login" pseudo-tab).
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    let _ = app.emit("nexon-login", serde_json::json!({ "state": "open" }));
+    log::info!(
+        "[Launcher] Nexon login window opened{}",
+        if email.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() { " (email prefilled)" } else { "" }
+    );
+
+    // Wait for WebView2/WebKitGTK to initialize on nexon.com/robots.txt, then clear
+    // all browsing data (cookies, storage, tokens) for this profile webview before
+    // loading NEXON_LOGIN_URL so stale sessions/SSO cannot auto-sign-in or loop.
+    for _ in 0..60 {
+        if window.url().map(|u| u.as_str().contains("nexon.com")).unwrap_or(false) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    {
+        let w = window.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = w.clear_all_browsing_data();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            for _ in 0..10 {
+                let mut found_session_cookie = false;
+                for u in [
+                    "https://www.nexon.com/",
+                    "https://nexon.com/",
+                    "https://nxl.nxfs.nexon.com/",
+                    "https://api.nexon.io/",
+                ] {
+                    if let Ok(url) = u.parse::<tauri::Url>() {
+                        if let Ok(cookies) = w.cookies_for_url(url) {
+                            for c in cookies {
+                                let name = c.name().to_string();
+                                if matches!(name.as_str(), "NxLSession" | "TpaSession" | "AToken" | "g_AToken" | "arenaSid") {
+                                    found_session_cookie = true;
+                                }
+                                let _ = w.delete_cookie(c);
+                            }
+                        }
+                    }
+                }
+                if let Ok(all) = w.cookies() {
+                    for c in all {
+                        if c.domain().map(|d| d.to_ascii_lowercase().contains("nexon")).unwrap_or(false) {
+                            let name = c.name().to_string();
+                            if matches!(name.as_str(), "NxLSession" | "TpaSession" | "AToken" | "g_AToken" | "arenaSid") {
+                                found_session_cookie = true;
+                            }
+                            let _ = w.delete_cookie(c);
+                        }
+                    }
+                }
+                if !found_session_cookie {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        }).await;
+    }
+    if let Err(e) = window.navigate(NEXON_LOGIN_URL.parse().unwrap()) {
+        // Do not leave the login window (and its cookie-bearing data dir) behind.
+        let _ = window.destroy();
+        return Err(e.to_string());
+    }
 
     // A web login can end with only arenaSid; it is upgraded via access + account
     // once the window has left the login page, at most 3 times.
@@ -5267,8 +5770,18 @@ async fn nexon_login_webview(
     // GUI then applies its optional fallback).
     let mut session_secs: i64 = 0;
     let mut session_src = "no expiry from Nexon";
+    // A stuck window (captcha loop, a page that never returns) must not poll
+    // forever: give up after 10 minutes and let the user try again.
+    const LOGIN_TIMEOUT_SECS: u64 = 10 * 60;
+    let login_started = std::time::Instant::now();
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if login_started.elapsed().as_secs() >= LOGIN_TIMEOUT_SECS {
+            let _ = window.destroy();
+            return Err(
+                "Timed out waiting for the Nexon login after 10 minutes. Try again, or sign in to the Nexon Launcher and use Import.".to_string(),
+            );
+        }
         if app.get_webview_window("nexon_login").is_none() {
             // Window closed by the user: use the last cookies read, if they hold a session.
             let d = dev.clone();
@@ -5349,6 +5862,10 @@ async fn nexon_login_webview(
             session_src = "Nexon login reply";
         }
         let on_login_page = url.contains("/account/en/login") || url.contains("/nxl/login");
+        if on_login_page && !map.contains_key("mp_expires_in") {
+            pending = false;
+            continue;
+        }
         let after_login = !on_login_page && upgrade_tries < 3 && !map.contains_key("NxLSession") && !map.contains_key("TpaSession");
         if after_login {
             upgrade_tries += 1;
@@ -5358,9 +5875,17 @@ async fn nexon_login_webview(
             continue;
         }
         let d = dev.clone();
-        let polled = tauri::async_runtime::spawn_blocking(move || auth::session_from_login_cookies(&map, &d, after_login))
-            .await
-            .map_err(|e| e.to_string())?;
+        let polled = match tauri::async_runtime::spawn_blocking(move || {
+            auth::session_from_login_cookies(&map, &d, after_login)
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = window.destroy();
+                return Err(e.to_string());
+            }
+        };
         match polled {
             Ok(Some(session)) => {
                 if let Some(n) = session.refreshed_expires_in.filter(|n| *n > 0) {
@@ -5499,10 +6024,15 @@ fn import_or_refresh_nexon_launcher_session(
         .filter(|s| !s.is_empty())
         .and_then(|id| profile::ProfileStore::load().ok().and_then(|st| st.get(id).map(|p| p.session_expires_at)))
         .unwrap_or(0);
-    // Skip a source whose session was already found expired and has not changed since.
-    if import_guard::blocked(SOURCE, source_mtime, profile_expires_at).is_some() {
-        log::info!("[Launcher] Nexon Launcher import skipped: its session was already found expired");
-        return Err("The Nexon Launcher's saved session was already found expired and has not changed since. Log in to the Nexon Launcher, then import again.".to_string());
+    // A guard flag used to fail the import outright, which made the launcher look
+    // broken and stayed stuck until the cookie file changed. Asking for an import
+    // means "try now": log the history and attempt it anyway. The flag expires on
+    // its own after a couple of hours, and a good import clears it below.
+    if let Some(flag) = import_guard::blocked(SOURCE, source_mtime, profile_expires_at) {
+        log::info!(
+            "[Launcher] Importing from the Nexon Launcher again (an earlier attempt was found expired {} min ago)",
+            import_guard::now_secs().saturating_sub(flag.flagged_at) / 60
+        );
     }
     let mut session = auth::import_from_nexon_launcher(&dev).map_err(|e| e.to_string())?;
     // Check the session before handing it over; a dead one is flagged, not saved.
@@ -5560,6 +6090,12 @@ fn login_device_id(profile_id: Option<&str>, email: &str) -> String {
 }
 
 /// Store a full session (cookies + NxLSession) on a profile, like the CLI does.
+/// Returns `{ profileId, switched, name }`: `profileId` is the profile that
+/// actually holds the session now. It differs from `id` when the session belongs
+/// to a different Nexon account -- then the session goes to that account's own
+/// profile (an existing one, or a newly created one) instead of overwriting the
+/// profile the user was looking at. Writing one account's session into another
+/// profile is exactly how profiles got swapped by accident.
 #[tauri::command]
 fn launcher_save_profile_session(
     id: String,
@@ -5567,17 +6103,119 @@ fn launcher_save_profile_session(
     expires_in: Option<i32>,
     fresh: Option<bool>,
     source: Option<String>,
-) -> Result<(), String> {
+) -> Result<serde_json::Value, String> {
+    use mabi_pack2::launcher::profile::{Profile, ProfileStore};
     if source.as_deref() == Some("webview") {
         ensure_not_launcher_imported(Some(&id))?;
     }
-    // A new sign-in restarts the signed-in clock and drops the old session's expiry.
-    if fresh.unwrap_or(false) {
-        mabi_pack2::launcher::profile::mark_login(&id).map_err(|e| e.to_string())?;
-    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let fresh = fresh.unwrap_or(false);
     // 0 = Nexon gave no expiry: the profile keeps it unknown.
-    mabi_pack2::launcher::profile::save_session(&id, &session, expires_in.unwrap_or(0))
-        .map_err(|e| e.to_string())
+    let expires = expires_in.unwrap_or(0);
+    let mut store = ProfileStore::load().map_err(|e| e.to_string())?;
+    let existing = store
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| format!("Profile not found: {}", id))?;
+
+    if existing.session_belongs_to_other_account(&session) {
+        let fingerprint = session.hashed_user_id.clone();
+        // Another profile already holds this account: put the session there.
+        let reuse = store
+            .profiles
+            .iter()
+            .find(|p| p.id != id && !fingerprint.is_empty() && p.account_fingerprint() == fingerprint)
+            .map(|p| p.id.clone());
+        let target = match reuse {
+            Some(target_id) => {
+                let name = match store.get_mut(&target_id) {
+                    Some(p) => {
+                        if fresh {
+                            p.apply_login(now);
+                        }
+                        p.apply_session(&session, expires, now);
+                        p.name.clone()
+                    }
+                    None => String::new(),
+                };
+                log::warn!(
+                    "[Launcher] Session belongs to a different Nexon account; stored on '{}' instead of '{}'",
+                    name,
+                    existing.name
+                );
+                (target_id, name)
+            }
+            None => {
+                // No profile for this account yet: create one and leave the old
+                // profile (and its own session) untouched.
+                let mut created = Profile::new(&existing.name, &existing.email);
+                created.client_dir = existing.client_dir.clone();
+                created.auto_login = existing.auto_login;
+                created.profile_type = existing.profile_type.clone();
+                created.imported_from = existing.imported_from.clone();
+                created.login_ip = existing.login_ip.clone();
+                created.login_port = existing.login_port;
+                created.chat_ip = existing.chat_ip.clone();
+                created.chat_port = existing.chat_port;
+                created.is_official = existing.is_official;
+                let base = {
+                    let trimmed = existing.name.trim();
+                    if trimmed.is_empty() {
+                        "Nexon".to_string()
+                    } else {
+                        trimmed.to_string()
+                    }
+                };
+                let mut suffix: u32 = 2;
+                let name = loop {
+                    let candidate = format!("{} ({})", base, suffix);
+                    if !store.profiles.iter().any(|p| p.name.eq_ignore_ascii_case(&candidate)) {
+                        break candidate;
+                    }
+                    suffix += 1;
+                    if suffix > 99 {
+                        break format!("{} ({})", base, now);
+                    }
+                };
+                created.name = name.clone();
+                created.device_tag = name.clone();
+                if fresh {
+                    created.apply_login(now);
+                }
+                created.apply_session(&session, expires, now);
+                let created_id = created.id.clone();
+                log::warn!(
+                    "[Launcher] Session belongs to a different Nexon account; created profile '{}' so '{}' keeps its own session",
+                    name,
+                    existing.name
+                );
+                store.upsert(created);
+                (created_id, name)
+            }
+        };
+        // The account that was just signed into is the one the user wants to see.
+        store.active_id = target.0.clone();
+        store.save().map_err(|e| e.to_string())?;
+        return Ok(serde_json::json!({
+            "profileId": target.0,
+            "switched": true,
+            "name": target.1,
+        }));
+    }
+
+    {
+        let p = store.get_mut(&id).ok_or_else(|| format!("Profile not found: {}", id))?;
+        if fresh {
+            p.apply_login(now);
+        }
+        p.apply_session(&session, expires, now);
+    }
+    let name = store.get(&id).map(|p| p.name.clone()).unwrap_or_default();
+    store.save().map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "profileId": id, "switched": false, "name": name }))
 }
 
 /// Email/password login. Returns {session} or {mfa_required, mfa_key} or {captcha_required}.
@@ -5869,236 +6507,101 @@ async fn launcher_get_version(session: SessionInfo) -> Result<serde_json::Value,
 #[tauri::command]
 
 fn launcher_list_profiles() -> Result<serde_json::Value, String> {
-
-    #[cfg(not(target_os = "windows"))]
-
-    return Err("launcher only available on Windows".to_string());
-
-    #[cfg(target_os = "windows")]
-
-    {
-
-        let store = mabi_pack2::launcher::profile::ProfileStore::load().map_err(|e| e.to_string())?;
-
-        let active_id = store.active_id.clone();
-
-        let summaries: Vec<mabi_pack2::launcher::profile::ProfileSummary> = store.profiles.iter()
-
-            .map(mabi_pack2::launcher::profile::ProfileSummary::from)
-
-            .collect();
-
-        serde_json::to_value(serde_json::json!({
-
-            "profiles": summaries,
-
-            "active_id": active_id
-
-        })).map_err(|e| e.to_string())
-
-    }
-
+    let store = mabi_pack2::launcher::profile::ProfileStore::load().map_err(|e| e.to_string())?;
+    let active_id = store.active_id.clone();
+    let summaries: Vec<mabi_pack2::launcher::profile::ProfileSummary> = store.profiles.iter()
+        .map(mabi_pack2::launcher::profile::ProfileSummary::from)
+        .collect();
+    serde_json::to_value(serde_json::json!({
+        "profiles": summaries,
+        "active_id": active_id
+    })).map_err(|e| e.to_string())
 }
 
-
-
 #[tauri::command]
-
 fn launcher_save_profile(
-
     id: Option<String>,
-
     name: String,
-
     email: String,
-
     client_dir: String,
-
     auto_login: bool,
-
     profile_type: Option<String>,
-
     imported_from: Option<String>,
-
     login_ip: Option<String>,
-
     login_port: Option<u16>,
-
     chat_ip: Option<String>,
-
     chat_port: Option<u16>,
-
     is_official: Option<bool>,
-
 ) -> Result<String, String> {
-
-    #[cfg(not(target_os = "windows"))]
-
-    return Err("launcher only available on Windows".to_string());
-
-    #[cfg(target_os = "windows")]
-
-    {
-
-        use mabi_pack2::launcher::profile::{Profile, ProfileStore};
-
-        let mut store = ProfileStore::load().map_err(|e| e.to_string())?;
-
-        // Deduplicate: if creating new and same email exists, update that profile
-        let resolved_id = if id.is_none() && !email.is_empty() {
-            store.profiles.iter().find(|p| !p.is_launcher_imported() && p.email.eq_ignore_ascii_case(&email)).map(|p| p.id.clone())
-        } else {
-            id.clone()
-        };
-
-        let mut profile = if let Some(ref existing_id) = resolved_id {
-
-            store.get(existing_id).cloned().unwrap_or_else(|| Profile::new(&name, &email))
-
-        } else {
-
-            Profile::new(&name, &email)
-
-        };
-
-        profile.name = name;
-
-        profile.email = email;
-
-        profile.client_dir = client_dir;
-
-        profile.auto_login = auto_login;
-
-        if let Some(v) = profile_type { profile.profile_type = v; }
-
-        if let Some(v) = imported_from.filter(|s| !s.is_empty()) { profile.imported_from = v; }
-
-        if let Some(v) = login_ip { profile.login_ip = v; }
-
-        if let Some(v) = login_port { profile.login_port = v; }
-
-        if let Some(v) = chat_ip { profile.chat_ip = v; }
-
-        if let Some(v) = chat_port { profile.chat_port = v; }
-
-        if let Some(v) = is_official { profile.is_official = v; }
-
-        let profile_id = profile.id.clone();
-
-        store.upsert(profile);
-
-        store.save().map_err(|e| e.to_string())?;
-
-        Ok(profile_id)
-
-    }
-
+    use mabi_pack2::launcher::profile::{Profile, ProfileStore};
+    let effective_client_dir = if client_dir.trim().is_empty() {
+        get_default_client_dir()
+    } else {
+        client_dir
+    };
+    // Store the canonical form (C:\Nexon\Library\mabinogi\appdata), never a
+    // mixed-separator path from a hand-edited or legacy JSON file.
+    let effective_client_dir = mabi_pack2::launcher::paths::normalize_path(&effective_client_dir);
+    let mut store = ProfileStore::load().map_err(|e| e.to_string())?;
+    // Deduplicate: if creating new and same email exists, update that profile
+    let resolved_id = if id.is_none() && !email.is_empty() {
+        store.profiles.iter().find(|p| !p.is_launcher_imported() && p.email.eq_ignore_ascii_case(&email)).map(|p| p.id.clone())
+    } else {
+        id.clone()
+    };
+    let mut profile = if let Some(ref existing_id) = resolved_id {
+        store.get(existing_id).cloned().unwrap_or_else(|| Profile::new(&name, &email))
+    } else {
+        Profile::new(&name, &email)
+    };
+    profile.name = name;
+    profile.email = email;
+    profile.client_dir = effective_client_dir;
+    profile.auto_login = auto_login;
+    if let Some(v) = profile_type { profile.profile_type = v; }
+    if let Some(v) = imported_from.filter(|s| !s.is_empty()) { profile.imported_from = v; }
+    if let Some(v) = login_ip { profile.login_ip = v; }
+    if let Some(v) = login_port { profile.login_port = v; }
+    if let Some(v) = chat_ip { profile.chat_ip = v; }
+    if let Some(v) = chat_port { profile.chat_port = v; }
+    if let Some(v) = is_official { profile.is_official = v; }
+    let profile_id = profile.id.clone();
+    store.upsert(profile);
+    store.save().map_err(|e| e.to_string())?;
+    Ok(profile_id)
 }
 
-
-
 #[tauri::command]
-
 fn launcher_delete_profile(id: String) -> Result<bool, String> {
-
-    #[cfg(not(target_os = "windows"))]
-
-    return Err("launcher only available on Windows".to_string());
-
-    #[cfg(target_os = "windows")]
-
-    {
-
-        mabi_pack2::launcher::profile::delete_profile(&id).map_err(|e| e.to_string())
-
-    }
-
+    mabi_pack2::launcher::profile::delete_profile(&id).map_err(|e| e.to_string())
 }
 
-
-
 #[tauri::command]
-
 fn launcher_set_active_profile(id: String) -> Result<(), String> {
-
-    #[cfg(not(target_os = "windows"))]
-
-    return Err("launcher only available on Windows".to_string());
-
-    #[cfg(target_os = "windows")]
-
-    {
-
-        mabi_pack2::launcher::profile::set_active_profile(&id).map_err(|e| e.to_string())
-
-    }
-
+    mabi_pack2::launcher::profile::set_active_profile(&id).map_err(|e| e.to_string())
 }
 
-
-
 #[tauri::command]
-
 fn launcher_load_profile(id: String) -> Result<serde_json::Value, String> {
-
-    #[cfg(not(target_os = "windows"))]
-
-    return Err("launcher only available on Windows".to_string());
-
-    #[cfg(target_os = "windows")]
-
-    {
-
-        let profile = mabi_pack2::launcher::profile::load_profile(&id).map_err(|e| e.to_string())?;
-
-        // Return summary (no session token) + whether session is valid
-
-        let summary = mabi_pack2::launcher::profile::ProfileSummary::from(&profile);
-
-        let mut val = serde_json::to_value(summary).map_err(|e| e.to_string())?;
-
-        // Include session_token only for autologin use — strip from normal display
-
-        if profile.auto_login && profile.is_session_valid() {
-
-            val["session_token_for_autologin"] = serde_json::Value::String(profile.session_token.clone());
-
-        }
-
-        Ok(val)
-
+    let profile = mabi_pack2::launcher::profile::load_profile(&id).map_err(|e| e.to_string())?;
+    // Return summary (no session token) + whether session is valid
+    let summary = mabi_pack2::launcher::profile::ProfileSummary::from(&profile);
+    let mut val = serde_json::to_value(summary).map_err(|e| e.to_string())?;
+    // Include session_token only for autologin use — strip from normal display
+    if profile.auto_login && profile.is_session_valid() {
+        val["session_token_for_autologin"] = serde_json::Value::String(profile.session_token.clone());
     }
-
+    Ok(val)
 }
 
-
-
 #[tauri::command]
-
 fn launcher_update_profile_session(
-
     id: String,
-
     session_token: String,
-
     expires_in: i32,
-
 ) -> Result<(), String> {
-
-    #[cfg(not(target_os = "windows"))]
-
-    return Err("launcher only available on Windows".to_string());
-
-    #[cfg(target_os = "windows")]
-
-    {
-
-        mabi_pack2::launcher::profile::update_session(&id, &session_token, expires_in)
-
-            .map_err(|e| e.to_string())
-
-    }
-
+    mabi_pack2::launcher::profile::update_session(&id, &session_token, expires_in)
+        .map_err(|e| e.to_string())
 }
 
 
@@ -6169,12 +6672,88 @@ async fn launcher_launch(
 
         use mabi_pack2::launcher::launch as launcher_mod;
 
-        let dir = Path::new(&client_dir);
-
-        if !dir.join("Client.exe").exists() {
-
+        let raw_dir = Path::new(&client_dir);
+        let appdata_dir = raw_dir.join("appdata");
+        let dir = if raw_dir.join("Client.exe").exists() {
+            raw_dir
+        } else if appdata_dir.join("Client.exe").exists() {
+            &appdata_dir
+        } else {
             return Err(format!("Client.exe not found in: {}", client_dir).into());
+        };
 
+        let auryn_log_to_patcher = {
+            let mods_dir = dir.join("mods");
+            std::fs::read_dir(&mods_dir).ok().into_iter().flatten().flatten().any(|e| {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("mod")).unwrap_or(false) {
+                    if let Ok(txt) = std::fs::read_to_string(&p) {
+                        return txt.lines().any(|l| {
+                            let s = l.trim();
+                            if let Some((k, v)) = s.split_once('=') {
+                                let k = k.trim();
+                                let v = v.trim().trim_matches('"');
+                                (k == "log_to_patcher" || k == "console_to_patcher") && (v == "true" || v == "1")
+                            } else { false }
+                        });
+                    }
+                }
+                false
+            })
+        };
+        static AURYN_TAILER_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if auryn_log_to_patcher
+            && AURYN_TAILER_RUNNING
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_ok()
+        {
+            let log_path = dir.join("auryn.log");
+            let mut offset = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+            std::thread::spawn(move || {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut idle_ticks = 0u32;
+                let mut pending = String::new();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    if let Ok(mut f) = std::fs::File::open(&log_path) {
+                        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                        if len < offset { offset = 0; }
+                        if len > offset && f.seek(SeekFrom::Start(offset)).is_ok() {
+                            let mut buf = Vec::new();
+                            if f.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                                offset += buf.len() as u64;
+                                idle_ticks = 0;
+                                pending.push_str(&String::from_utf8_lossy(&buf));
+                                while let Some(nl) = pending.find('\n') {
+                                    let raw_line = pending[..nl].trim();
+                                    let line = if raw_line.starts_with('[') && raw_line.len() > 22 && raw_line.as_bytes()[20] == b']' && raw_line.as_bytes()[21] == b' ' {
+                                        raw_line[22..].trim_start()
+                                    } else {
+                                        raw_line
+                                    }.to_string();
+                                    pending.drain(..=nl);
+                                    if !line.is_empty() && !line.contains("No BlackCipher found yet") {
+                                        log::info!("[Auryn] {}", line);
+                                        if line.contains("[exit]") {
+                                            AURYN_TAILER_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+                                            return;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    idle_ticks += 1;
+                    if idle_ticks >= 360 { break; }
+                }
+                AURYN_TAILER_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
         }
 
         // Run pre-launch hook
@@ -6187,6 +6766,12 @@ async fn launcher_launch(
         // Session after the official flow (possibly refreshed), kept if a later step fails.
         let token_before = session.as_ref().map(|s| s.access_token.clone()).unwrap_or_default();
         let mut launched_session: Option<SessionInfo> = None;
+
+        if let Some(pname) = profile_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            std::env::set_var("AURYN_PROFILE_NAME", pname);
+        } else {
+            std::env::remove_var("AURYN_PROFILE_NAME");
+        }
 
         let result = if let Some(ip) = login_ip.as_ref().filter(|s| !s.is_empty()) {
 
@@ -6730,16 +7315,15 @@ fn save_features_to_archive(
 
 
 
-/// Read locally installed Mabinogi version from Windows registry.
-
+/// Read locally installed Mabinogi version from Windows registry or detected game folder.
 #[tauri::command]
-
 fn get_mabi_version_local() -> Option<serde_json::Value> {
+    let mut client_dir: Option<String> = None;
     #[cfg(target_os = "windows")]
     {
         use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
         use winreg::RegKey;
-        let client_dir = RegKey::predef(HKEY_CURRENT_USER)
+        client_dir = RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey("SOFTWARE\\Nexon\\Mabinogi")
             .ok()
             .and_then(|k| k.get_value::<String, _>("").ok())
@@ -6753,18 +7337,43 @@ fn get_mabi_version_local() -> Option<serde_json::Value> {
                     }
                 }
                 None
-            })?;
-        let ver_path = std::path::Path::new(&client_dir).join("version.dat");
-        let version_str = std::fs::read(&ver_path).ok()
-            .filter(|b| b.len() >= 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]).to_string());
-        Some(serde_json::json!({
-            "installed_version": version_str.unwrap_or_default(),
-            "client_dir": client_dir,
-        }))
+            });
     }
-    #[cfg(not(target_os = "windows"))]
-    None
+    let client_dir = client_dir.or_else(|| {
+        mabi_pack2::launcher::detect::find_game_exe()
+            .and_then(|exe| exe.parent().map(|d| d.to_string_lossy().to_string()))
+    })?;
+    // Registry / config paths can carry mixed separators too.
+    let client_dir = mabi_pack2::launcher::paths::normalize_path(&client_dir);
+    let ver_path = std::path::Path::new(&client_dir).join("version.dat");
+    let version_str = std::fs::read(&ver_path).ok()
+        .filter(|b| b.len() >= 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]).to_string());
+    Some(serde_json::json!({
+        "installed_version": version_str.unwrap_or_default(),
+        "client_dir": client_dir,
+    }))
+}
+
+/// Resolve a default Mabinogi folder: detected install folder if found, otherwise
+/// the folder containing the running executable (or current working directory).
+#[tauri::command]
+fn get_default_client_dir() -> String {
+    use mabi_pack2::launcher::paths::normalize_path;
+    if let Some(dir) = mabi_pack2::launcher::detect::find_game_exe()
+        .and_then(|exe| exe.parent().map(|d| d.to_string_lossy().to_string()))
+    {
+        let dir = normalize_path(&dir);
+        if !dir.trim().is_empty() {
+            return dir;
+        }
+    }
+    let fallback = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()))
+        .or_else(|| std::env::current_dir().ok().map(|d| d.to_string_lossy().to_string()))
+        .unwrap_or_else(|| ".".to_string());
+    normalize_path(&fallback)
 }
 
 
@@ -8787,13 +9396,15 @@ pub fn run() {
 
             preview_loose_file, get_entry_bytes, read_loose_bytes, find_loose_texture,
 
-            get_mods_dir, list_mod_files, load_mod_file, set_mod_item_enabled, set_mod_enabled, sync_runtime_mod_patches, get_mod_template, get_api_port, api_start, api_stop, nexon_login_webview, clear_nexon_login,
+            get_mods_dir, detect_mod_capabilities, toggle_nps64_proxy, list_mod_files, load_mod_file, set_mod_item_enabled, set_mod_enabled, sync_runtime_mod_patches, get_mod_template, get_api_port, api_start, api_stop, nexon_login_webview, nexon_login_focus, nexon_poll_browser_login, nexon_launcher_open, clear_nexon_login,
+
+            validate_hook, nexon_pipe_status,
 
             fetch_web_mods_catalog, install_web_mod, installed_web_mods_info, list_installed_web_mods, remove_web_mod, community_mod_connect, community_mod_disconnect, community_mod_sync, apply_mods_to_game,prepare_mods_cache,
             read_uotiara_install, set_uotiara_mods_installed,
             site::site_account, site::site_login, site::site_logout, site::site_get_selections, site::site_put_selections, site::site_upload_mod,
             site::browser_show, site::browser_set_bounds, site::browser_hide, site::browser_navigate, site::browser_action,
-            site::browser_state, site::browser_set_theme, site::browser_tabs, site::browser_new_tab, site::browser_switch_tab, site::browser_close_tab,
+            site::browser_eval, site::browser_state, site::browser_set_theme, site::browser_tabs, site::browser_new_tab, site::browser_switch_tab, site::browser_close_tab, site::browser_reset_home,
             userscripts::userscripts_list, userscripts::userscripts_set_enabled, userscripts::userscripts_run_menu, userscripts::userscripts_import, userscripts::userscripts_dir,
 
             launcher_import_session, launcher_login, launcher_autologin, launcher_get_passport,
@@ -8818,7 +9429,7 @@ pub fn run() {
 
             apply_mod,
 
-            get_mabi_version_local, get_mabi_version_remote, get_mabi_version_from_launcher_cache,
+            get_mabi_version_local, get_default_client_dir, get_mabi_version_remote, get_mabi_version_from_launcher_cache,
 
             convert_xml_compiled, export_pmg_obj, verify_game_files, repair_game_files, patch_game_files, check_patch_version, clear_patch_cache,
 

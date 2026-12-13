@@ -91,7 +91,8 @@ pub fn commands() -> Vec<Command<'static>> {
                 .arg(game_path_arg())
                 .arg(product_id_arg())
                 .arg(Arg::new("folder").long("folder").value_name("PATH").action(ArgAction::Append).help("A game folder to check (repeatable; checks several installs)"))
-                .arg(Arg::new("all-folders").long("all-folders").action(ArgAction::SetTrue).help("Check every auto-detected Mabinogi install")),
+                .arg(Arg::new("all-folders").long("all-folders").action(ArgAction::SetTrue).help("Check every auto-detected Mabinogi install"))
+                .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("Output manifest hash, Nexon buildtime, and version info as JSON")),
             Command::new("update")
                 .about("Download and apply game updates from Nexon's CDN")
                 .arg(profile_arg())
@@ -423,6 +424,12 @@ fn run_launcher_cmd(name: &str, sub: &clap::ArgMatches) -> Result<i32> {
             if !folders.is_empty() {
                 let statuses = patch::check_folders(&folders, Some(&mut s));
                 if s.refreshed_expires_in.is_some() { save_profile_session(&p, &s); }
+                if sub.get_flag("json") {
+                    // --json used to be silently ignored in multi-folder mode.
+                    println!("{}", serde_json::json!({ "folders": statuses }));
+                    let any_update = statuses.iter().any(|st| st.update_available == Some(true));
+                    return Ok(if any_update { 2 } else { 0 });
+                }
                 let mut any_update = false;
                 for st in &statuses {
                     match (st.update_available, &st.error) {
@@ -440,6 +447,23 @@ fn run_launcher_cmd(name: &str, sub: &clap::ArgMatches) -> Result<i32> {
                 save_profile_session(&p, &s);
             }
             let c = c?;
+            if sub.get_flag("json") {
+                let m = patch::load_manifest(&roots, &c.remote_hash)?;
+                let bt = m.buildtime as i64;
+                let local_ver = patch::read_version_dat(&roots);
+                let managed = patch::lookup_managed_version(bt, local_ver, true);
+                let out = serde_json::json!({
+                    "game_dir": roots.install_root.display().to_string(),
+                    "local_hash": c.local_hash,
+                    "remote_hash": c.remote_hash,
+                    "update_available": c.update_available,
+                    "buildtime": bt,
+                    "local_version": local_ver,
+                    "managed_version": managed,
+                });
+                println!("{}", out);
+                return Ok(if c.update_available { 2 } else { 0 });
+            }
             println!("Game folder:     {}", roots.install_root.display());
             println!("Remote manifest: {}", c.remote_hash);
             println!("Local manifest:  {}", c.local_hash.as_deref().unwrap_or("(none)"));

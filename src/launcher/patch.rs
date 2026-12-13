@@ -79,7 +79,13 @@ pub struct GameRoots {
 
 impl GameRoots {
     pub fn resolve(path: impl AsRef<Path>) -> GameRoots {
-        let mut p = path.as_ref().to_path_buf();
+        // Nexon's appconfig.json mixes `C:/…` with `…\appdata`; keep one form.
+        let normalized = crate::launcher::paths::normalize_path(&path.as_ref().to_string_lossy());
+        let mut p = if normalized.is_empty() {
+            path.as_ref().to_path_buf()
+        } else {
+            std::path::PathBuf::from(normalized)
+        };
         if p.extension().map(|e| e.eq_ignore_ascii_case("exe")).unwrap_or(false) {
             p = p.parent().map(Path::to_path_buf).unwrap_or(p);
         }
@@ -387,6 +393,44 @@ impl Default for PatchOptions {
 }
 
 /// Block while `pause` is set, returning early if `cancel` is set. Polls at 100ms.
+/// Returns true if `path` is a custom LibLoader/Auryn `nps64.dll` that should not be
+/// overwritten by Nexon's official `nps64.dll` during patching or repair.
+pub fn is_protected_nps64(path: &Path) -> bool {
+    let is_nps64 = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("nps64.dll"));
+    if !is_nps64 {
+        return false;
+    }
+    // nps64.dat is a backup of the official DLL, not proof that the current one is custom:
+    // after the proxy is disabled the stock DLL is back, and Nexon's own nps64.dll update
+    // must still be allowed to overwrite it. Only a DLL that differs from that backup is
+    // protected by this shortcut.
+    let dat = path.with_file_name("nps64.dat");
+    if dat.exists() {
+        match (std::fs::read(path), std::fs::read(&dat)) {
+            (Ok(cur), Ok(stock)) if cur != stock => return true,
+            _ => {}
+        }
+    }
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let mut buf = Vec::new();
+        let _ = (&mut f).take(2 * 1024 * 1024).read_to_end(&mut buf);
+        const MARKERS: &[&[u8]] = &[
+            b"nps64.dat",
+            b"NpsEntryPoint",
+            b"LibLoader",
+            b"Loader.cfg",
+            b"NPS64_CAPABILITY_KEY",
+        ];
+        if MARKERS.iter().any(|m| buf.windows(m.len()).any(|w| w == *m)) {
+            return true;
+        }
+    }
+    false
+}
+
 fn wait_if_paused(pause: &AtomicBool, cancel: &AtomicBool) {
     while pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -481,6 +525,17 @@ pub fn run_patcher(
                 return;
             }
             let full = content_root.join(&e.path);
+            if is_protected_nps64(&full) {
+                log(format!(
+                    "[Patcher] Protecting custom LibLoader/Auryn {} from Nexon overwrite.",
+                    e.path
+                ));
+                let done = scanned.fetch_add(1, Ordering::Relaxed) + 1;
+                if done % 250 == 0 || done == total {
+                    on_event(PatchEvent::Scan { done, total, need: need.lock().unwrap().len(), file: e.path.clone() });
+                }
+                return;
+            }
             let local_size = std::fs::metadata(&full).map(|m| m.len() as i64).unwrap_or(-1);
             let reason = if opts.mode == PatchMode::ForceAll {
                 Some("Re-download")
@@ -645,6 +700,9 @@ fn patch_file(
 ) -> Result<()> {
     let dest = crate::common::safe_join(root, &e.path)?;
     refuse_links(root, &dest)?;
+    if is_protected_nps64(&dest) {
+        return Ok(());
+    }
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -1480,6 +1538,34 @@ mod tests {
         assert_eq!(read_version_dat(&roots), Some(517));
         assert_eq!(read_version_dat_file(&patch_dat), Some(517));
         assert!(!tmp.join("appdata").join("version.dat.tmp").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn protects_custom_nps64_dll_and_dat_from_overwrite() {
+        let tmp = std::env::temp_dir().join(format!("mabi_nps64_prot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let dll = tmp.join("nps64.dll");
+        let dat = tmp.join("nps64.dat");
+        let other = tmp.join("Client.exe");
+
+        // Regular nps64.dll without .dat or custom markers is not protected
+        std::fs::write(&dll, b"MZ_NEXON_ORIGINAL").unwrap();
+        std::fs::write(&other, b"nps64.dat").unwrap();
+        assert!(!is_protected_nps64(&dll));
+        assert!(!is_protected_nps64(&other));
+
+        // Presence of nps64.dat protects nps64.dll
+        std::fs::write(&dat, b"MZ_DAT").unwrap();
+        assert!(is_protected_nps64(&dll));
+
+        // Even without nps64.dat, LibLoader/Auryn markers in nps64.dll protect it
+        let _ = std::fs::remove_file(&dat);
+        std::fs::write(&dll, b"MZ...LibLoader...nps64.dat").unwrap();
+        assert!(is_protected_nps64(&dll));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

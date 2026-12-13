@@ -464,6 +464,15 @@ pub fn browser_action(app: AppHandle, action: String) -> Result<(), String> {
     wv.eval(js).map_err(|e| e.to_string())
 }
 
+/// Run `js` in the active Browser tab. Used by the in-app Nexon login to prefill the
+/// account's email in Nexon's own form (never to bypass anything: it only sets an
+/// empty email field and dispatches the input/change events the page listens for).
+#[tauri::command]
+pub fn browser_eval(app: AppHandle, js: String) -> Result<(), String> {
+    let wv = browser(&app).ok_or("the Browser tab is not open")?;
+    wv.eval(&js).map_err(|e| e.to_string())
+}
+
 /// Current address and title of the active tab (the address bar polls this:
 /// single-page sites change the address with history.pushState, which raises no load event).
 #[tauri::command]
@@ -512,6 +521,32 @@ pub async fn browser_close_tab(app: AppHandle, label: String) -> Result<(), Stri
         Some(l) => { show_only(&app, &l); emit_tabs(&app); }
         None => { open_tab(&app, parse_url(SITE_HOME)?, true)?; }
     }
+    Ok(())
+}
+
+/// Close every Browser tab and show the website home in a fresh first tab. Called after an
+/// in-app sign-in (and on cancel): the login flow can leave Nexon/SSO tabs behind, and with
+/// more servers coming (private servers, the JP/KR/CN clients) keeping a fixed home page is
+/// more robust than tracking every URL a login flow may open.
+#[tauri::command]
+pub async fn browser_reset_home(app: AppHandle) -> Result<(), String> {
+    let labels: Vec<String> = {
+        let mut t = TABS.lock().unwrap();
+        let labels = t.list.iter().map(|x| x.label.clone()).collect::<Vec<_>>();
+        t.list.clear();
+        t.active = None;
+        // Let the next tab take the plain first-tab label again.
+        t.next = 0;
+        labels
+    };
+    for label in labels {
+        if let Some(wv) = app.get_webview(&label) {
+            let _ = wv.close();
+        }
+        crate::userscripts::tab_closed(&label);
+    }
+    open_tab(&app, parse_url(SITE_HOME)?, true)?;
+    emit_tabs(&app);
     Ok(())
 }
 
