@@ -5593,7 +5593,7 @@ fn is_our_launcher_image(name: &str) -> bool {
 }
 
 /// File name of a sysinfo process (works whether name() keeps the extension or not).
-#[cfg(windows)]
+/// Available on every platform: the hook check that uses it is not Windows-only.
 fn process_image_name(p: &sysinfo::Process) -> String {
     p.exe()
         .and_then(|p| p.file_name())
