@@ -12,6 +12,7 @@
 *.msi
 *.pdb
 .build-temp*
+/mabi-patcher/
 
 # Files the exe writes next to itself
 *.log
