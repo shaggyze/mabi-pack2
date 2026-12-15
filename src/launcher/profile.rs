@@ -925,9 +925,20 @@ mod repair_and_account_tests {
     #[test]
     fn mixed_separator_client_dir_is_repaired() {
         let mut p = Profile::new("main", "");
-        p.client_dir = r"C:\Nexon/Library/mabinogi\appdata".to_string();
-        assert!(p.normalize(), "a mixed-separator path must be rewritten");
-        assert_eq!(p.client_dir, r"C:\Nexon\Library\mabinogi\appdata");
+        // The canonical separator is the platform's: Windows collapses / into \,
+        // Unix collapses duplicate and trailing /.
+        #[cfg(windows)]
+        {
+            p.client_dir = r"C:\Nexon/Library/mabinogi\appdata".to_string();
+            assert!(p.normalize(), "a mixed-separator path must be rewritten");
+            assert_eq!(p.client_dir, r"C:\Nexon\Library\mabinogi\appdata");
+        }
+        #[cfg(not(windows))]
+        {
+            p.client_dir = "/Nexon//Library/mabinogi/appdata/".to_string();
+            assert!(p.normalize(), "a duplicate-separator path must be rewritten");
+            assert_eq!(p.client_dir, "/Nexon/Library/mabinogi/appdata");
+        }
         assert!(!p.normalize(), "an already clean path is left alone");
     }
 

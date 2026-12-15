@@ -6,7 +6,7 @@
 /// - feature flag toggles (features.xml.compiled round-trip)
 /// - pack/extract settings
 /// - API exposure metadata
-/// - runtime memory patches applied at client launch (Auryn-style AOB)
+/// - runtime memory patches applied at client launch (overlay-style AOB)
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -98,11 +98,11 @@ pub struct FeatureSettings {
     pub disable: Option<Vec<String>>,
 }
 
-/// Runtime memory patch (Auryn-style AOB), applied to a live process at
+/// Runtime memory patch (overlay-style AOB), applied to a live process at
 /// client launch by the launch-patch engine. Mirrors the `patches.json`
 /// schema so `.mod` files can carry client
 /// patches directly instead of a separate JSON. Consumed by `aob_patch`
-/// (drafts/auryn-launchpatch/aob_patch.rs) once that lands in-crate.
+/// (the aob_patch draft) once that lands in-crate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryPatch {
     /// Human-readable patch name, e.g. "uncap_production".
@@ -186,6 +186,23 @@ pub struct InstallReport {
     pub settings_updated: std::collections::BTreeMap<String, bool>,
 }
 
+/// Optional launcher-integration names declared by a runtime mod. The launcher only knows
+/// these generic keys; the actual variable and flag names live in the `.mod` data, so no
+/// companion project name has to appear in the launcher's source.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IntegrationSettings {
+    /// Env var carrying the profile name to the companion/hook processes.
+    pub profile_env: Option<String>,
+    /// Env var carrying the 1-based launch slot (1..16).
+    pub index_env: Option<String>,
+    /// Env var carrying the Client.exe PID (set after spawn; inherited by post-launch hooks).
+    pub pid_env: Option<String>,
+    /// `%TEMP%` ready-flag file name pattern; `{pid}` is replaced by the Client PID.
+    pub ready_flag: Option<String>,
+    /// `%TEMP%` context file name pattern; `{pid}` is replaced by the Client PID.
+    pub ctx_file: Option<String>,
+}
+
 /// Top-level `.mod` file structure.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ModPackage {
@@ -202,6 +219,18 @@ pub struct ModPackage {
     pub api: Option<ApiSettings>,
     /// Installation directives for mabi-patcher working directory, /mods folder, and settings.
     pub install: Option<InstallSettings>,
+    /// Optional launcher-integration names (see [IntegrationSettings]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<IntegrationSettings>,
+    /// Optional GUI capability switches declared by the mod, e.g. `[ui] launch_all = true`.
+    /// Each key is a feature name the launcher knows; the mod decides whether it is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<toml::Table>,
+    /// Any other top-level tables/keys the mod carries — for example an overlay engine's own
+    /// `[<prefix>.builtin]` toggle block. Kept verbatim so a Mods-UI toggle rewrites the file
+    /// without dropping data this build does not interpret.
+    #[serde(flatten)]
+    pub extra: toml::Table,
 }
 
 impl ModPackage {
@@ -261,6 +290,85 @@ impl ModPackage {
         toml::to_string_pretty(self).map_err(|e| anyhow::anyhow!("Serialize error: {}", e))
     }
 
+    /// Path inside `extra` to the engine's builtin toggle table, if the mod carries one:
+    /// a table named `builtin` or ending in `.builtin` (e.g. `[<engine>.builtin]`).
+    fn builtin_path(&self) -> Option<Vec<String>> {
+        fn find(tbl: &toml::Table, prefix: Vec<String>) -> Option<Vec<String>> {
+            for (k, v) in tbl {
+                let Some(sub) = v.as_table() else { continue };
+                let mut path = prefix.clone();
+                path.push(k.clone());
+                if k == "builtin" || k.ends_with(".builtin") {
+                    return Some(path);
+                }
+                if let Some(inner) = find(sub, path) {
+                    return Some(inner);
+                }
+            }
+            None
+        }
+        find(&self.extra, Vec::new())
+    }
+
+    fn builtin_table(&self) -> Option<&toml::Table> {
+        let path = self.builtin_path()?;
+        let mut cur: &toml::Table = &self.extra;
+        for seg in &path {
+            cur = cur.get(seg)?.as_table()?;
+        }
+        Some(cur)
+    }
+
+    fn builtin_table_mut(&mut self) -> Option<&mut toml::Table> {
+        let path = self.builtin_path()?;
+        let mut cur: &mut toml::Table = &mut self.extra;
+        for seg in &path {
+            cur = cur.get_mut(seg)?.as_table_mut()?;
+        }
+        Some(cur)
+    }
+
+    /// Boolean toggles from the engine's builtin table (sorted by name). Shown in the Mods UI
+    /// next to the memory patches so the engine's fast toggles are visible and switchable.
+    pub fn engine_flags(&self) -> Vec<(String, bool)> {
+        let Some(t) = self.builtin_table() else { return Vec::new() };
+        let mut out: Vec<(String, bool)> = t
+            .iter()
+            .filter_map(|(k, v)| v.as_bool().map(|b| (k.clone(), b)))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Flip one engine builtin toggle in place. False when the key is not a boolean in the table.
+    pub fn set_engine_flag(&mut self, name: &str, enabled: bool) -> bool {
+        match self.builtin_table_mut().and_then(|t| t.get_mut(name)) {
+            Some(v) if v.is_bool() => {
+                *v = toml::Value::Boolean(enabled);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A GUI capability switch from the mod's `[ui]` table (e.g. `launch_all`). Absent or
+    /// non-boolean means off. The launcher never hardcodes which installs may use a feature:
+    /// a mod that provides it declares the switch.
+    pub fn ui_feature(&self, name: &str) -> bool {
+        self.ui
+            .as_ref()
+            .and_then(|t| t.get(name))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    /// True when the engine toggles ask for its log to be mirrored into the launcher log.
+    pub fn engine_logs_to_patcher(&self) -> bool {
+        self.engine_flags()
+            .iter()
+            .any(|(k, v)| (k == "log_to_patcher" || k == "console_to_patcher") && *v)
+    }
+
     pub fn is_api_public(&self) -> bool {
         self.api.as_ref().and_then(|a| a.public).unwrap_or(false)
     }
@@ -295,7 +403,7 @@ impl ModPackage {
 
     /// Process and apply installation directives from the `.mod` file:
     /// - Copies binaries/working_dir_files to the patcher's working directory.
-    /// - Updates event hooks in `config.json` (e.g. before_launch = "Auryn.exe").
+    /// - Updates event hooks in `config.json` (e.g. before_launch = "Companion.exe").
     /// - Returns an InstallReport detailing what was applied.
     pub fn apply_install_directives(&self, source_dir: &Path, patcher_root: &Path) -> Result<InstallReport> {
         let mut report = InstallReport::default();
@@ -416,7 +524,7 @@ action       = "replace"
 enable  = []
 disable = []
 
-# --- Runtime memory patches (Auryn-style AOB) --------------------------
+# --- Runtime memory patches (overlay-style AOB) --------------------------
 # Applied to the live client at launch by the launch-patch engine. `pattern`
 # uses space-separated hex bytes with `?`/`??` wildcards; `patch` is the
 # replacement bytes written at (match + offset). `n` targets the Nth match.
@@ -435,10 +543,10 @@ disable = []
 #
 # [install]
 # target_folder     = "mods"
-# working_dir_files = ["Auryn.exe"]
+# working_dir_files = ["Companion.exe"]
 #
 # [install.hooks]
-# before_launch = "Auryn.exe"
+# before_launch = "Companion.exe"
 #
 # [install.settings]
 # mod_files = true
@@ -459,15 +567,15 @@ mod tests {
     fn install_schema_parses_and_roundtrips() {
         let toml_src = r#"
 [meta]
-name = "Auryn"
+name = "Overlay Companion"
 version = "1.0.0"
 
 [install]
 target_folder = "mods"
-working_dir_files = ["Auryn.exe"]
+working_dir_files = ["Companion.exe"]
 
 [install.hooks]
-before_launch = "Auryn.exe"
+before_launch = "Companion.exe"
 
 [install.settings]
 mod_files = true
@@ -476,8 +584,8 @@ enabled = true
         let pkg = ModPackage::from_str(toml_src).expect("should parse install table");
         let install = pkg.install.expect("install settings present");
         assert_eq!(install.target_folder.as_deref(), Some("mods"));
-        assert_eq!(install.working_dir_files, vec!["Auryn.exe"]);
-        assert_eq!(install.hooks.unwrap().before_launch.as_deref(), Some("Auryn.exe"));
+        assert_eq!(install.working_dir_files, vec!["Companion.exe"]);
+        assert_eq!(install.hooks.unwrap().before_launch.as_deref(), Some("Companion.exe"));
         assert_eq!(install.settings.unwrap().mod_files, Some(true));
     }
 
@@ -545,5 +653,68 @@ action = "delete"
         let serialized = pkg.to_toml().expect("should serialize .mod");
         let reparsed = ModPackage::from_str(&serialized).expect("re-parsed .mod should be valid");
         assert!(!reparsed.meta.enabled);
+    }
+
+    #[test]
+    fn engine_block_and_integration_survive_roundtrip() {
+        let src = r#"
+[meta]
+name = "runtime_mod"
+version = "1.0"
+
+[ui]
+launch_all = true
+
+[integration]
+profile_env = "COMPANION_PROFILE_NAME"
+index_env = "COMPANION_CLIENT_INDEX"
+pid_env = "COMPANION_CLIENT_PID"
+ready_flag = "companion_ready_{pid}.flag"
+ctx_file = "companion_ctx_{pid}.txt"
+
+[overlay.builtin]
+enable_multiclient = true
+enable_overlay = false
+log_to_patcher = true
+
+[[memory_patches]]
+name = "zoom"
+pattern = "48 8B ? ? FF 52 ? 84 C0"
+patch = "90 90"
+"#;
+        let mut pkg = ModPackage::from_str(src).expect("parse");
+        assert!(pkg.ui_feature("launch_all"));
+        assert!(!pkg.ui_feature("something_else"));
+        let int = pkg.integration.as_ref().expect("integration block");
+        assert_eq!(int.index_env.as_deref(), Some("COMPANION_CLIENT_INDEX"));
+        assert_eq!(int.ready_flag.as_deref(), Some("companion_ready_{pid}.flag"));
+        assert_eq!(
+            pkg.engine_flags(),
+            vec![
+                ("enable_multiclient".to_string(), true),
+                ("enable_overlay".to_string(), false),
+                ("log_to_patcher".to_string(), true),
+            ]
+        );
+        assert!(pkg.engine_logs_to_patcher());
+        assert!(pkg.set_engine_flag("enable_overlay", true));
+        assert!(!pkg.set_engine_flag("nope", true));
+        pkg.memory_patches[0].enabled = false;
+
+        let text = pkg.to_toml().expect("serialize");
+        let back = ModPackage::from_str(&text).expect("reparse");
+        assert_eq!(back.integration.as_ref().unwrap().pid_env.as_deref(), Some("COMPANION_CLIENT_PID"));
+        assert_eq!(
+            back.engine_flags(),
+            vec![
+                ("enable_multiclient".to_string(), true),
+                ("enable_overlay".to_string(), true),
+                ("log_to_patcher".to_string(), true),
+            ],
+            "engine builtin table must survive a Mods-UI rewrite; serialized was:\n{}",
+            text
+        );
+        assert!(!back.memory_patches[0].enabled);
+        assert!(back.ui_feature("launch_all"), "ui switches must survive a Mods-UI rewrite");
     }
 }

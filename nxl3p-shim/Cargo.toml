@@ -15,6 +15,7 @@ path = "src/lib.rs"
 
 [dependencies]
 winapi = { version = "0.3.9", features = ["synchapi", "handleapi", "winnt", "minwindef", "winbase", "fileapi", "memoryapi", "processenv"] }
+serde_json = "1"
 
 [profile.release]
 opt-level = "s"

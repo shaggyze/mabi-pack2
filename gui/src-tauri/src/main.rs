@@ -390,7 +390,12 @@ fn run_cli_logic() -> Result<()> {
     
     let mut loggers: Vec<Box<dyn SharedLogger>> = Vec::new();
     loggers.push(TermLogger::new(console_level, ConfigBuilder::new().build(), TerminalMode::Mixed, ColorChoice::Auto));
-    if let Ok(f) = OpenOptions::new().append(true).create(true).open("log.txt") {
+    // Daily log beside the executable: ./Logs/mabi-patcher/mp_<YYYY-MM-DD>.txt
+    let cli_log_path = mabi_pack2::launcher::default_log_path();
+    if let Some(parent) = cli_log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(f) = OpenOptions::new().append(true).create(true).open(&cli_log_path) {
         loggers.push(WriteLogger::new(file_level, ConfigBuilder::new().build(), f));
     }
     let _ = CombinedLogger::init(loggers);

@@ -32,29 +32,29 @@ pub const STUB_FLAG: &str = "--nxl3p-stub";
 #[cfg_attr(not(windows), allow(dead_code))]
 const LEGACY_TICKET_FILE: &str = "mabi-patcher-nxl3p-ticket.txt";
 /// Env var naming the ticket mapping for the shim (inherited by Client.exe).
-pub const TICKET_MAP_ENV: &str = "MABI_PATCHER_TICKET_MAP";
+pub const TICKET_MAP_ENV: &str = "NXL3P_TICKET_MAP";
 /// Client.exe argument carrying the mapping name when the environment is lost
 /// (elevated launch through ShellExecuteEx). The game ignores unknown arguments.
-pub const TICKET_MAP_ARG: &str = "--mabi-map";
+pub const TICKET_MAP_ARG: &str = "--nxl3p-map";
 /// Env var naming the per-launch ticket *file*: the shim's fallback when the
 /// one-shot mapping is already consumed, zeroed or was never named.
-pub const TICKET_FILE_ENV: &str = "MABI_PATCHER_TICKET_FILE";
+pub const TICKET_FILE_ENV: &str = "NXL3P_TICKET_FILE";
 /// Client.exe argument carrying that file's path when the environment is lost
 /// (elevated launch through ShellExecuteEx). The game ignores unknown arguments.
-pub const TICKET_FILE_ARG: &str = "--mabi-ticket-file";
+pub const TICKET_FILE_ARG: &str = "--nxl3p-ticket-file";
 /// Kernel object names: all session-local, all per launch except the launch lock.
-const TICKET_MAP_PREFIX: &str = r"Local\mabi-patcher.ticket.";
-const STUB_EVENT_PREFIX: &str = r"Local\mabi-patcher.stub.";
+const TICKET_MAP_PREFIX: &str = r"Local\nxl3p.ticket.";
+const STUB_EVENT_PREFIX: &str = r"Local\nxl3p.stub.";
 /// Named mutex serializing launches (see `win::LaunchLock`).
 #[cfg(windows)]
-const LAUNCH_MUTEX: &str = r"Local\mabi-patcher.launch";
+const LAUNCH_MUTEX: &str = r"Local\nxl3p.launch";
 /// Set for the whole time a game session is being served: the fixed SDK pipe name is
 /// owned then, so any other launch (including one from another mabi-patcher process)
 /// must refuse instead of creating a second server on the same name.
-const SERVING_EVENT: &str = r"Local\mabi-patcher.serving";
+const SERVING_EVENT: &str = r"Local\nxl3p.serving";
 /// Ticket mapping layout: [magic u32 LE][len u32 LE][UTF-8 ticket], zero padded.
 pub const TICKET_MAP_CAPACITY: usize = 4096;
-pub const TICKET_MAP_MAGIC: u32 = u32::from_le_bytes(*b"MPT1");
+pub const TICKET_MAP_MAGIC: u32 = u32::from_le_bytes(*b"NXL1");
 /// Longest ticket accepted (UTF-16 units the shim's buffers take).
 const TICKET_MAX_CHARS: usize = 1023;
 pub const NEXON_PIPE_NAME: &str = r"\\.\pipe\{79d303ac-af79-46c3-9ae0-6cd4ff4805ad}";
@@ -74,7 +74,9 @@ const SHIM_GRACE_MS: u64 = 3_000;
 const LAUNCH_LOCK_TIMEOUT_MS: u32 = SHIM_READY_TIMEOUT_MS + SHIM_GRACE_MS as u32 + 15_000;
 
 /// Log the shim appends to in %TEMP%; trimmed at launch once it passes `SHIM_LOG_MAX`.
-pub const SHIM_LOG_FILE: &str = "mabi-patcher-nxl3p-shim.log";
+pub const SHIM_LOG_FILE: &str = "nxl3p-shim.log";
+/// Log name older builds used; trimmed at launch so a stale one does not grow.
+const LEGACY_SHIM_LOG_FILE: &str = "mabi-patcher-nxl3p-shim.log";
 #[cfg(windows)]
 const SHIM_LOG_MAX: u64 = 1024 * 1024;
 #[cfg(windows)]
@@ -876,8 +878,38 @@ pub fn pipe_holder() -> Option<(u32, Option<String>)> {
     }
 }
 
+/// Stop every SDK pipe server this process runs. The official Nexon Launcher needs the fixed
+/// pipe name for its own login, so the GUI calls this before starting it. Returns how many
+/// servers were stopped.
+pub fn stop_pipe_servers() -> usize {
+    #[cfg(windows)]
+    {
+        win::stop_all_servers()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// True while this process serves at least one game session's SDK pipe.
+pub fn own_serving() -> bool {
+    #[cfg(windows)]
+    {
+        win::serving_own_pipe()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// One-line description of the current pipe state, for logs and diagnostics.
 pub fn describe_pipe() -> String {
+    #[cfg(windows)]
+    if win::serving_own_pipe() {
+        return "The Nexon SDK pipe is served by this mabi-patcher session.".to_string();
+    }
     let state = probe_pipe();
     let holder = pipe_holder();
     let who = match &holder {
@@ -1313,7 +1345,7 @@ mod win {
 
     fn deploy_dir() -> Result<PathBuf> {
         let base = std::env::var("LOCALAPPDATA").map_err(|_| anyhow!("LOCALAPPDATA not set"))?;
-        let dir = PathBuf::from(base).join("mabi-patcher").join("nxl3p");
+        let dir = PathBuf::from(base).join("nxl3p");
         std::fs::create_dir_all(dir.join("bin"))?;
         Ok(dir)
     }
@@ -1404,6 +1436,7 @@ mod win {
 
         let tmp = std::env::temp_dir();
         let _ = super::trim_log_file(&tmp.join(super::SHIM_LOG_FILE), super::SHIM_LOG_MAX, super::SHIM_LOG_KEEP);
+        let _ = super::trim_log_file(&tmp.join(LEGACY_SHIM_LOG_FILE), super::SHIM_LOG_MAX, super::SHIM_LOG_KEEP);
         // Older builds handed the ticket over in a fixed %TEMP% file; never leave one behind.
         let _ = std::fs::remove_file(tmp.join(LEGACY_TICKET_FILE));
 
@@ -1558,8 +1591,25 @@ mod win {
     ) -> std::result::Result<(Handle, Handle), DWORD> {
         use winapi::um::processthreadsapi::{CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
         use winapi::um::winbase::{CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, STARTF_USESHOWWINDOW};
+        // The game must not inherit any launcher-private variable: the ticket names, the
+        // launch-context names a mod declares (`..._CLIENT_INDEX` / `..._CLIENT_PID` /
+        // `..._PROFILE_NAME`), or anything else this app sets. Only the pairs below are added back.
+        let keep = |k: &[u16]| -> bool {
+            let name = String::from_utf16_lossy(k).to_ascii_uppercase();
+            !(name.starts_with("MABI_PATCHER_")
+                || name.starts_with("NXL3P_")
+                || name.ends_with("_CLIENT_INDEX")
+                || name.ends_with("_CLIENT_PID")
+                || name.ends_with("_PROFILE_NAME"))
+        };
         let vars = std::env::vars_os()
-            .map(|(k, v)| (k.encode_wide().collect(), v.encode_wide().collect()))
+            .map(|(k, v)| {
+                (
+                    k.encode_wide().collect::<Vec<u16>>(),
+                    v.encode_wide().collect::<Vec<u16>>(),
+                )
+            })
+            .filter(|(k, _)| keep(k))
             .collect();
         let mut env = if ticket_file.is_empty() {
             env_block_with_pairs(vars, &[(TICKET_MAP_ENV, map_name)])
@@ -1773,11 +1823,44 @@ mod win {
         OWN_SERVING_COUNT.load(std::sync::atomic::Ordering::Relaxed) > 0
     }
 
+    /// For [super::describe_pipe]: probing our own pipe with a client connection would show
+    /// up as a rejected client in the server loop (and briefly take an instance the game
+    /// might need), so the description is answered without touching the pipe.
+    pub(super) fn serving_own_pipe() -> bool {
+        own_serving_any()
+    }
+
     /// One game this process started and is serving: which Client.exe gets which ticket.
     struct ServedClient {
         pid: u32,
         ticket: String,
         hashed_user_no: String,
+    }
+
+    /// Raw (stop event, pipe) handles of every pipe server this process runs. The GUI uses
+    /// this to release the fixed SDK pipe name before starting the official Nexon Launcher
+    /// (the launcher needs the name for its own login).
+    static LIVE_SERVERS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+    /// Stop every pipe server of this process: the watchers keep their own handles, and their
+    /// later stop() on an already-stopped server is harmless.
+    pub(super) fn stop_all_servers() -> usize {
+        let servers: Vec<(usize, usize)> = {
+            let mut list = LIVE_SERVERS.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *list)
+        };
+        if servers.is_empty() {
+            return 0;
+        }
+        let count = servers.len();
+        for (stop, pipe) in servers {
+            unsafe {
+                SetEvent(stop as HANDLE);
+                winapi::um::ioapiset::CancelIoEx(pipe as HANDLE, std::ptr::null_mut());
+            }
+        }
+        log::info!("[Launcher] Released {} Nexon SDK pipe server(s)", count);
+        count
     }
 
     /// Every game this process serves, shared by all pipe server instances. The pipe name is
@@ -1928,6 +2011,10 @@ mod win {
             let thread = std::thread::spawn(move || {
                 serve(raw_pipe as HANDLE, raw_stop as HANDLE, &game);
             });
+            {
+                let mut list = LIVE_SERVERS.lock().unwrap_or_else(|e| e.into_inner());
+                list.push((stop.raw() as usize, pipe.raw() as usize));
+            }
             Ok(PipeServer { pipe, stop, _serving: serving, game_pid, thread: Some(thread) })
         }
 
@@ -1941,6 +2028,11 @@ mod win {
                 let _ = t.join();
             }
             unregister_served(self.game_pid);
+            {
+                let mut list = LIVE_SERVERS.lock().unwrap_or_else(|e| e.into_inner());
+                let stop_raw = self.stop.raw() as usize;
+                list.retain(|(stop, _)| *stop != stop_raw);
+            }
             // The shared SERVING_EVENT stays set on purpose: another mabi-patcher process may
             // already be serving, and only closing every handle (all sessions ending) drops
             // the named object. The count just tracks this process's live sessions.
@@ -2187,12 +2279,12 @@ mod tests {
             assert!(!is_braced_guid(bad), "{}", bad);
         }
         let map = ticket_map_name(&g);
-        assert_eq!(map, format!(r"Local\mabi-patcher.ticket.{}", g));
+        assert_eq!(map, format!(r"Local\nxl3p.ticket.{}", g));
         assert!(is_ticket_map_name(&map));
         assert!(!is_ticket_map_name(&stub_event_name(&g)));
         assert!(!is_ticket_map_name(r"Global\mabi-patcher.ticket.{01234567-89AB-CDEF-0123-456789ABCDEF}"));
         assert_eq!(ready_event_name(&map), format!("{}.ready", map));
-        assert!(stub_event_name(&g).starts_with(r"Local\mabi-patcher.stub.{"));
+        assert!(stub_event_name(&g).starts_with(r"Local\nxl3p.stub.{"));
         assert_ne!(format_guid([1; 16]), format_guid([2; 16]));
     }
 
@@ -2219,19 +2311,19 @@ mod tests {
     fn map_arg_round_trip() {
         let map = ticket_map_name("{01234567-89AB-CDEF-0123-456789ABCDEF}");
         let p = params_with_map_arg("/P:abc /L:en", &map);
-        assert_eq!(p, format!("/P:abc /L:en --mabi-map {}", map));
+        assert_eq!(p, format!("/P:abc /L:en --nxl3p-map {}", map));
         assert_eq!(map_name_from_command_line(&format!("\"C:\\Mabi\\Client.exe\" {}", p)), Some(map.as_str()));
-        assert_eq!(params_with_map_arg("", &map), format!("--mabi-map {}", map));
+        assert_eq!(params_with_map_arg("", &map), format!("--nxl3p-map {}", map));
         assert_eq!(map_name_from_command_line("Client.exe /P:abc"), None);
-        assert_eq!(map_name_from_command_line("Client.exe --mabi-map"), None);
-        assert_eq!(map_name_from_command_line(r"Client.exe --mabi-map Local\evil"), None);
+        assert_eq!(map_name_from_command_line("Client.exe --nxl3p-map"), None);
+        assert_eq!(map_name_from_command_line(r"Client.exe --nxl3p-map Local\evil"), None);
     }
 
     #[test]
     fn ticket_map_encoding() {
         let v = encode_ticket_map("passport-ü").unwrap();
         assert_eq!(v.len(), TICKET_MAP_CAPACITY);
-        assert_eq!(&v[..4], b"MPT1");
+        assert_eq!(&v[..4], b"NXL1");
         assert_eq!(decode_ticket_map(&v).as_deref(), Some("passport-ü"));
         assert!(encode_ticket_map("").is_err());
         assert!(encode_ticket_map("a\0b").is_err());
@@ -2246,20 +2338,20 @@ mod tests {
     #[test]
     fn env_block_sets_and_replaces_key() {
         let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
-        let vars = vec![(w("Path"), w(r"C:\x")), (w("mabi_patcher_ticket_map"), w("old")), (w("=C:"), w(r"C:\"))];
+        let vars = vec![(w("Path"), w(r"C:\x")), (w("nxl3p_ticket_map"), w("old")), (w("=C:"), w(r"C:\"))];
         let block = env_block_with_pairs(vars, &[(TICKET_MAP_ENV, "NEW")]);
         let text = String::from_utf16(&block).unwrap();
         assert!(text.ends_with("\0\0"));
         let entries: Vec<&str> = text.trim_end_matches('\0').split('\0').collect();
-        assert_eq!(entries, [r"=C:=C:\", "MABI_PATCHER_TICKET_MAP=NEW", r"Path=C:\x"]);
+        assert_eq!(entries, [r"=C:=C:\", "NXL3P_TICKET_MAP=NEW", r"Path=C:\x"]);
     }
 
     #[test]
     fn ticket_file_arg_round_trip() {
         let p = params_with_ticket_file_arg("/P:abc /L:en", r"C:\Users\A B\ticket.bin");
-        assert_eq!(p, "/P:abc /L:en --mabi-ticket-file \"C:\\Users\\A B\\ticket.bin\"");
-        assert!(p.contains("--mabi-ticket-file"));
-        assert_eq!(params_with_ticket_file_arg("", r"C:\t.bin"), "--mabi-ticket-file \"C:\\t.bin\"");
+        assert_eq!(p, "/P:abc /L:en --nxl3p-ticket-file \"C:\\Users\\A B\\ticket.bin\"");
+        assert!(p.contains("--nxl3p-ticket-file"));
+        assert_eq!(params_with_ticket_file_arg("", r"C:\t.bin"), "--nxl3p-ticket-file \"C:\\t.bin\"");
     }
 
     #[test]

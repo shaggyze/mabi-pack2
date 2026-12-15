@@ -180,7 +180,7 @@ static TEST_STATE_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new(
 /// The downloaded packages are NOT here: they are written straight into the mods folder
 /// under their original filename (an archive's header key depends on that name), and the
 /// generated `.mod` files reference them by that bare name, so `mods/` stays portable.
-/// Extracted outputs (the .mod and Auryn.exe/dll/asi) go to the game dir via `root`.
+/// Extracted outputs (the .mod and companion exe/dll/asi) go to the game dir via `root`.
 fn state_base() -> PathBuf {
     #[cfg(test)]
     if let Some(path) = TEST_STATE_ROOT.get() {

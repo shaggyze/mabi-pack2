@@ -294,7 +294,7 @@ The helper looks for the newest `data_#####.it` template in the standard
 Nexon package folder. If none is found, enter your package folder or an
 original `.it` file, or leave the prompt blank to use the helper's manual
 header and entries salts with payload encryption. Existing output files
-are not overwritten. Packing errors appear in the console or `log.txt`.
+are not overwritten. Packing errors appear in the console or the daily log under `Logs/mabi-patcher/mp_<YYYY-MM-DD>.txt`.
 
 ### Log in, patch and launch
 

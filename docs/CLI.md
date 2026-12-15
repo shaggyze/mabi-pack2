@@ -18,7 +18,7 @@ Sources: `src/bin/mabi-pack-cli.rs` (archive commands, `serve`,
 
 | Option | Description |
 |---|---|
-| `-v`, `--verbose` | Repeat for more detail. `-v` = info, `-vv` = debug, `-vvv` = trace. With one or more `-v`, the same log is also appended to `log.txt` in the current folder. |
+| `-v`, `--verbose` | Repeat for more detail. `-v` = info, `-vv` = debug, `-vvv` = trace. With one or more `-v`, the same log is also written to `Logs/mabi-patcher/mp_<YYYY-MM-DD>.txt` beside the executable. |
 | `-V`, `--version` | Print the program version (from `Cargo.toml`). |
 | `-h`, `--help` | Help for the program or a command. |
 

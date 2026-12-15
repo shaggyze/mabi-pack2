@@ -393,7 +393,7 @@ impl Default for PatchOptions {
 }
 
 /// Block while `pause` is set, returning early if `cancel` is set. Polls at 100ms.
-/// Returns true if `path` is a custom LibLoader/Auryn `nps64.dll` that should not be
+/// Returns true if `path` is a custom LibLoader/nps64 `nps64.dll` that should not be
 /// overwritten by Nexon's official `nps64.dll` during patching or repair.
 pub fn is_protected_nps64(path: &Path) -> bool {
     let is_nps64 = path
@@ -527,7 +527,7 @@ pub fn run_patcher(
             let full = content_root.join(&e.path);
             if is_protected_nps64(&full) {
                 log(format!(
-                    "[Patcher] Protecting custom LibLoader/Auryn {} from Nexon overwrite.",
+                    "[Patcher] Protecting custom LibLoader/nps64 {} from Nexon overwrite.",
                     e.path
                 ));
                 let done = scanned.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1561,7 +1561,7 @@ mod tests {
         std::fs::write(&dat, b"MZ_DAT").unwrap();
         assert!(is_protected_nps64(&dll));
 
-        // Even without nps64.dat, LibLoader/Auryn markers in nps64.dll protect it
+        // Even without nps64.dat, LibLoader/nps64 markers in nps64.dll protect it
         let _ = std::fs::remove_file(&dat);
         std::fs::write(&dll, b"MZ...LibLoader...nps64.dat").unwrap();
         assert!(is_protected_nps64(&dll));

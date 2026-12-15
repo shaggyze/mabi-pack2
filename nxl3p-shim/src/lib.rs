@@ -11,25 +11,40 @@
 //!   0xbeef0005  getClientToken(buf, size)   -> i32
 //!   0xbeef0006  stub(buf, size)             -> i32
 //!
-//! Ticket hand-off: mabi-patcher puts the passport in a per-launch named file
-//! mapping `Local\mabi-patcher.ticket.{GUID}` (DACL: current user + SYSTEM)
-//! laid out as [magic "MPT1"][u32 LE length][UTF-8 ticket]. Its name comes from
-//! the `MABI_PATCHER_TICKET_MAP` env var, or `--mabi-map <name>` on the game's
-//! command line (an elevated start loses the environment). `init` copies the
-//! ticket, zeroes the mapping, clears the env var and sets `<name>.ready`.
-//! Nothing ticket-related is ever logged.
+//! Ticket hand-off, in order of preference:
+//!   1. the Nexon SDK pipe: `init` asks the launcher's pipe server (the stand-in
+//!      for `nexon_client.exe`) for `getProductTicket`, which is what the real
+//!      `nexon_x64.dll`'s caller does — no side channel touches the game;
+//!   2. a per-launch named file mapping `Local\nxl3p.ticket.{GUID}` (DACL:
+//!      current user + SYSTEM), laid out [magic "NXL1"][u32 LE len][UTF-8];
+//!      its name comes from `NXL3P_TICKET_MAP` or `--nxl3p-map`;
+//!   3. a session-long ticket file named by `NXL3P_TICKET_FILE` /
+//!      `--nxl3p-ticket-file` (the fallback for a late or second `init`).
+//! `init` copies the ticket, zeroes the mapping, clears the env var and sets
+//! `<name>.ready`. Nothing ticket-related is ever logged.
+//! The old `mabi-patcher`-named env vars, args and mapping prefix are still
+//! read, so an older launcher can still drive this build.
 
 /// Env var and command-line flag naming the ticket mapping (see the crate docs).
-pub const TICKET_MAP_ENV: &str = "MABI_PATCHER_TICKET_MAP";
-pub const TICKET_MAP_ARG: &str = "--mabi-map";
+pub const TICKET_MAP_ENV: &str = "NXL3P_TICKET_MAP";
+pub const TICKET_MAP_ARG: &str = "--nxl3p-map";
 /// Env var naming the session-long ticket *file*: the fallback for a late or
 /// second `init`, when the one-shot mapping is already consumed.
-pub const TICKET_FILE_ENV: &str = "MABI_PATCHER_TICKET_FILE";
+pub const TICKET_FILE_ENV: &str = "NXL3P_TICKET_FILE";
 /// Client.exe argument carrying that file's path (elevated starts lose the env).
-pub const TICKET_FILE_ARG: &str = "--mabi-ticket-file";
-const TICKET_MAP_PREFIX: &str = r"Local\mabi-patcher.ticket.";
+pub const TICKET_FILE_ARG: &str = "--nxl3p-ticket-file";
+const TICKET_MAP_PREFIX: &str = r"Local\nxl3p.ticket.";
+/// Names older builds used; still accepted so an older launcher keeps working.
+const LEGACY_MAP_ENV: &str = "MABI_PATCHER_TICKET_MAP";
+const LEGACY_FILE_ENV: &str = "MABI_PATCHER_TICKET_FILE";
+const LEGACY_MAP_ARG: &str = "--mabi-map";
+const LEGACY_FILE_ARG: &str = "--mabi-ticket-file";
+const LEGACY_MAP_PREFIX: &str = r"Local\mabi-patcher.ticket.";
 pub const TICKET_MAP_CAPACITY: usize = 4096;
-pub const TICKET_MAP_MAGIC: u32 = u32::from_le_bytes(*b"MPT1");
+pub const TICKET_MAP_MAGIC: u32 = u32::from_le_bytes(*b"NXL1");
+const LEGACY_TICKET_MAP_MAGIC: u32 = u32::from_le_bytes(*b"MPT1");
+/// The fixed Nexon SDK pipe name the launcher serves (src/launcher/launch.rs).
+pub const NEXON_PIPE_NAME: &str = r"\\.\pipe\{79d303ac-af79-46c3-9ae0-6cd4ff4805ad}";
 /// Longest ticket accepted, in UTF-16 units.
 pub const TICKET_MAX_CHARS: usize = 1023;
 
@@ -46,14 +61,16 @@ fn is_braced_guid(s: &str) -> bool {
 
 /// True if `name` is a mabi-patcher ticket mapping name.
 pub fn is_ticket_map_name(name: &str) -> bool {
-    name.strip_prefix(TICKET_MAP_PREFIX).is_some_and(is_braced_guid)
+    name.strip_prefix(TICKET_MAP_PREFIX)
+        .or_else(|| name.strip_prefix(LEGACY_MAP_PREFIX))
+        .is_some_and(is_braced_guid)
 }
 
 /// The mapping name from a `--mabi-map <name>` pair in a command line, if valid.
 pub fn map_name_from_command_line(cmdline: &str) -> Option<&str> {
     let mut it = cmdline.split_whitespace();
     while let Some(tok) = it.next() {
-        if tok == TICKET_MAP_ARG {
+        if tok == TICKET_MAP_ARG || tok == LEGACY_MAP_ARG {
             return it.next().map(|n| n.trim_matches('"')).filter(|n| is_ticket_map_name(n));
         }
     }
@@ -64,12 +81,16 @@ pub fn map_name_from_command_line(cmdline: &str) -> Option<&str> {
 /// A path may contain spaces, so a quoted value is taken up to its closing quote;
 /// only the shape is checked here, the file itself is validated when it is read.
 pub fn ticket_file_from_command_line(cmdline: &str) -> Option<String> {
-    let idx = cmdline.find(TICKET_FILE_ARG)?;
+    // New name first; an older launcher appends the legacy spelling instead.
+    let (idx, arg) = [TICKET_FILE_ARG, LEGACY_FILE_ARG]
+        .iter()
+        .filter_map(|a| cmdline.find(a).map(|i| (i, *a)))
+        .min_by_key(|(i, _)| *i)?;
     // The token has to start a word, not sit inside another argument.
     if idx > 0 && !cmdline[..idx].ends_with(char::is_whitespace) {
         return None;
     }
-    let rest = cmdline[idx + TICKET_FILE_ARG.len()..].trim_start();
+    let rest = cmdline[idx + arg.len()..].trim_start();
     let value = match rest.strip_prefix('"') {
         Some(quoted) => &quoted[..quoted.find('"')?],
         None => rest.split_whitespace().next()?,
@@ -79,7 +100,8 @@ pub fn ticket_file_from_command_line(cmdline: &str) -> Option<String> {
 
 /// The ticket in a mapping view, if the view holds a valid one.
 pub fn decode_ticket(view: &[u8]) -> Option<String> {
-    if view.len() < 8 || u32::from_le_bytes(view[..4].try_into().ok()?) != TICKET_MAP_MAGIC {
+    let magic = u32::from_le_bytes(view.get(..4)?.try_into().ok()?);
+    if view.len() < 8 || (magic != TICKET_MAP_MAGIC && magic != LEGACY_TICKET_MAP_MAGIC) {
         return None;
     }
     let n = u32::from_le_bytes(view[4..8].try_into().ok()?) as usize;
@@ -115,7 +137,7 @@ pub mod imp {
 
     fn log(msg: &str) {
         use std::io::Write;
-        let path = std::env::temp_dir().join("mabi-patcher-nxl3p-shim.log");
+        let path = std::env::temp_dir().join("nxl3p_shim.log");
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(f, "{}", msg);
         }
@@ -149,9 +171,12 @@ pub mod imp {
     /// inherits it), else the command-line fallback.
     fn mapping_name() -> Option<(String, &'static str)> {
         use winapi::um::processenv::SetEnvironmentVariableW;
-        let from_env = std::env::var(TICKET_MAP_ENV).ok();
-        if from_env.is_some() {
-            unsafe { SetEnvironmentVariableW(wide_z(TICKET_MAP_ENV).as_ptr(), std::ptr::null()) };
+        let from_env = std::env::var(TICKET_MAP_ENV)
+            .ok()
+            .or_else(|| std::env::var(LEGACY_MAP_ENV).ok());
+        // Clear both spellings: nothing the game starts may inherit the name.
+        for key in [TICKET_MAP_ENV, LEGACY_MAP_ENV] {
+            unsafe { SetEnvironmentVariableW(wide_z(key).as_ptr(), std::ptr::null()) };
         }
         if let Some(n) = from_env.filter(|n| is_ticket_map_name(n)) {
             return Some((n, "env"));
@@ -179,7 +204,7 @@ pub mod imp {
     /// The ticket file path: env var first (never cleared, so a late init still
     /// finds it), else the command-line fallback.
     fn ticket_file() -> Option<(String, &'static str)> {
-        if let Ok(p) = std::env::var(TICKET_FILE_ENV) {
+        if let Ok(p) = std::env::var(TICKET_FILE_ENV).or_else(|_| std::env::var(LEGACY_FILE_ENV)) {
             if !p.is_empty() {
                 return Some((p, "env"));
             }
@@ -230,7 +255,7 @@ pub mod imp {
     }
 
     /// Read the ticket from the mapping, then zero the mapping (one-shot).
-    fn read_mapping(name: &str) -> Option<String> {
+    fn read_mapping(name: &str, quiet_missing: bool) -> Option<String> {
         use winapi::um::memoryapi::{MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE};
         unsafe {
             let wname = wide_z(name);
@@ -241,7 +266,9 @@ pub mod imp {
                 h = OpenFileMappingW(access, 0, wname.as_ptr());
             }
             if h.is_null() {
-                log(&format!("init: ticket mapping not found (error {})", std::io::Error::last_os_error()));
+                if !quiet_missing {
+                    log(&format!("init: ticket mapping not found (error {})", std::io::Error::last_os_error()));
+                }
                 return None;
             }
             let view = MapViewOfFile(h, access, 0, 0, TICKET_MAP_CAPACITY) as *mut u8;
@@ -281,6 +308,67 @@ pub mod imp {
         }
     }
 
+    /// Ask the launcher's SDK pipe for this client's product ticket. This is the same
+    /// request the real nexon_x64.dll's caller makes. Returns None on any failure so the
+    /// mapping/file fallbacks (older launchers) still work.
+    fn ticket_from_pipe(product_id: u64) -> Option<String> {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            match std::fs::OpenOptions::new().read(true).write(true).open(NEXON_PIPE_NAME) {
+                Ok(mut pipe) => {
+                    let req = format!(
+                        "{{\"type\":\"getProductTicket\",\"req\":{{\"productId\":{}}},\"ver\":\"1.0\"}}",
+                        product_id
+                    );
+                    let body = req.into_bytes();
+                    let len = (body.len() as u32).to_le_bytes();
+                    if pipe.write_all(&len).is_err() || pipe.write_all(&body).is_err() {
+                        log("init: SDK pipe write failed");
+                        return None;
+                    }
+                    let mut lenb = [0u8; 4];
+                    if pipe.read_exact(&mut lenb).is_err() {
+                        log("init: SDK pipe closed before the response");
+                        return None;
+                    }
+                    let n = u32::from_le_bytes(lenb) as usize;
+                    if n == 0 || n > TICKET_MAP_CAPACITY {
+                        log("init: SDK pipe response length out of range");
+                        return None;
+                    }
+                    let mut buf = vec![0u8; n];
+                    if pipe.read_exact(&mut buf).is_err() {
+                        log("init: SDK pipe response truncated");
+                        return None;
+                    }
+                    let t = ticket_from_response(&buf)?;
+                    log("init: ticket loaded (SDK pipe)");
+                    return Some(t);
+                }
+                Err(_) => {
+                    if Instant::now() >= deadline {
+                        log("init: SDK pipe not available");
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        }
+    }
+
+    /// `res.ticket` out of an SDK response frame.
+    fn ticket_from_response(buf: &[u8]) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_slice(buf).ok()?;
+        if v["code"].as_i64().unwrap_or(-1) != 0 {
+            log("init: SDK pipe answered with an error code");
+            return None;
+        }
+        let t = v["res"]["ticket"].as_str()?.to_string();
+        (!t.is_empty() && !t.contains('\0') && t.encode_utf16().count() <= TICKET_MAX_CHARS).then_some(t)
+    }
+
     extern "system" fn shim_init(param: u64) -> i32 {
         log("init");
         let mut st = STATE.lock().unwrap();
@@ -288,29 +376,50 @@ pub mod imp {
         let pid = if param == 0 || param > 0xFFFF { 10200 } else { param };
         st.product_id = wide(&pid.to_string());
 
-        // 1. The one-shot mapping: the primary hand-off. Its name can be missing on
-        //    a late or second init (the first init clears the env var), which is why
-        //    the session-long file below exists.
-        let mut ready_name: Option<String> = None;
-        match mapping_name() {
-            Some((name, source)) => {
-                ready_name = Some(name.clone());
-                match read_mapping(&name) {
-                    Some(t) => {
-                        store_ticket(&mut st, t);
-                        log(&format!("init: ticket loaded (mapping from {})", source));
-                    }
-                    // Already initialised by an earlier call: keep that ticket.
-                    None if st.ok => log("init: mapping already consumed; keeping the loaded ticket"),
-                    None => log("init: no valid ticket in the mapping"),
-                }
-            }
-            None => log("init: no ticket mapping name (env or command line)"),
+        // The launcher's ready event is named after the mapping it created for this
+        // launch; signal it no matter which hand-off below succeeds.
+        let ready_name: Option<String> = mapping_name().map(|(name, _)| name);
+
+        // 0. The official hand-off: ask the launcher's SDK pipe server (the stand-in
+        //    for nexon_client.exe) for this client's ticket, which is what the real
+        //    nexon_x64.dll's caller does. No extra names are needed in the game.
+        if let Some(t) = ticket_from_pipe(pid) {
+            store_ticket(&mut st, t);
         }
 
-        // 2. The session-long ticket file: redundancy for exactly those cases. It is
-        //    never deleted and its env var is never cleared, so it keeps working after
-        //    the one-shot mapping has been consumed or closed.
+        // 1. One-shot mapping: fallback for launchers that predate the pipe hand-off.
+        //    Its name can be missing on a late or second init (the first init clears
+        //    the env var), which is why the session-long file below exists.
+        if !st.ok {
+            match ready_name.as_deref() {
+                Some(name) => {
+                    let mut first = read_mapping(name, false);
+                    if first.is_none() {
+                        // A fast second client (multiclient) can reach the shim while the
+                        // previous hand-off is still settling.
+                        for _ in 0..8 {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            if let Some(t) = read_mapping(name, true) {
+                                first = Some(t);
+                                break;
+                            }
+                        }
+                    }
+                    match first {
+                        Some(t) => {
+                            store_ticket(&mut st, t);
+                            log("init: ticket loaded (mapping)");
+                        }
+                        None => log("init: no valid ticket in the mapping"),
+                    }
+                }
+                None => log("init: no ticket mapping name (env or command line)"),
+            }
+        }
+
+        // 2. Session-long ticket file: redundancy for exactly those cases. It is never
+        //    deleted and its env var is never cleared, so it keeps working after the
+        //    one-shot mapping has been consumed or closed.
         if !st.ok {
             match ticket_file() {
                 Some((path, source)) => match read_ticket_file(&path) {
@@ -326,6 +435,9 @@ pub mod imp {
 
         let ok = st.ok;
         drop(st);
+        if !ok {
+            log("init: no ticket from mapping or file; NXALauncher init will fail");
+        }
         if ok {
             if let Some(name) = ready_name {
                 if !signal_ready(&name) {

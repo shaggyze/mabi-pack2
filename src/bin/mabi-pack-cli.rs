@@ -208,7 +208,12 @@ fn main() -> Result<()> {
     ));
 
     if file_log_level > LevelFilter::Off {
-        if let Ok(log_file) = OpenOptions::new().append(true).create(true).open("log.txt") {
+        // Daily log beside the executable: ./Logs/mabi-patcher/mp_<YYYY-MM-DD>.txt
+        let log_path = mabi_pack2::launcher::default_log_path();
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(log_file) = OpenOptions::new().append(true).create(true).open(&log_path) {
             loggers.push(WriteLogger::new(file_log_level, ConfigBuilder::new().build(), log_file));
         }
     }

@@ -313,7 +313,7 @@ input.form-input.invalid { border-color: #f87171 !important; box-shadow: 0 0 0 1
               <button class="tab-btn primary launcher-launch-big" id="btn-launcher-launch" style="flex:1">
                 <span id="btn-launcher-launch-text">Launch Mabinogi</span>
               </button>
-              <button class="tab-btn launcher-launch-big" id="btn-launcher-launch-all" data-tooltip="tooltip_launcher_launch_all">
+              <button class="tab-btn launcher-launch-big hidden" id="btn-launcher-launch-all" data-tooltip="tooltip_launcher_launch_all">
                 <span data-i18n="btn_launcher_launch_all">Launch All</span>
               </button>
             </div>
@@ -992,6 +992,10 @@ input.form-input.invalid { border-color: #f87171 !important; box-shadow: 0 0 0 1
             <div class="sys-stat">
               <span id="label-reset-login" data-i18n="label_reset_login">Clear WebView Login Cache (Fixes stuck 'Stay Logged In')</span>
               <button class="tab-btn" id="btn-reset-login-cache" style="padding:4px 12px; font-size:12px;" data-i18n="btn_reset_login_cache">Reset Cache</button>
+            </div>
+            <div class="sys-stat">
+              <span id="label-cleanup-pipes" data-i18n="label_cleanup_pipes">Clean up leftover pipes, WebView2 windows and stale login folders</span>
+              <button class="tab-btn" id="btn-launcher-release-pipes" style="padding:4px 12px; font-size:12px;" data-i18n="btn_launcher_release_pipes" data-tooltip="tooltip_launcher_release_pipes">Clean up &amp; release pipes</button>
             </div>
             <hr style="border:0;border-top:1px solid var(--border-glass);margin:12px 0;">
             <!-- Profile manager (moved from Launcher tab) -->

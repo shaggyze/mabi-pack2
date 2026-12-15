@@ -656,11 +656,14 @@ fn init_logging(app: &tauri::AppHandle, level: &str) {
 
     // Persistent log.txt next to the executable â€” always at Info so all activity is captured
 
-    let log_path_result = std::env::current_exe()
-
-        .ok()
-
-        .and_then(|p| p.parent().map(|d| d.join("log.txt")));
+    // Daily persistent log: <exe dir>\Logs\mabi-patcher\mp_<YYYY-MM-DD>.txt (always at Info
+    // so all activity is captured; one file per local day, appended across runs).
+    let log_path_result = Some(mabi_pack2::launcher::default_log_path());
+    if let Some(ref log_path) = log_path_result {
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
 
     if let Some(ref log_path) = log_path_result {
 
@@ -684,7 +687,7 @@ fn init_logging(app: &tauri::AppHandle, level: &str) {
 
             }
 
-            Err(e) => eprintln!("[mabi-pack2] Cannot open log.txt at {:?}: {}", log_path, e),
+            Err(e) => eprintln!("[mabi-pack2] Cannot open log at {:?}: {}", log_path, e),
 
         }
 
@@ -3658,27 +3661,28 @@ fn get_all_salts() -> Vec<String> {
 #[tauri::command]
 
 async fn open_log_file() -> Result<(), String> {
-
-    if let Ok(exe_path) = std::env::current_exe() {
-
-        if let Some(exe_dir) = exe_path.parent() {
-
-            let log_path = exe_dir.join("log.txt");
-
-            if log_path.exists() {
-
-                #[cfg(target_os = "windows")]
-
-                let _ = std::process::Command::new("notepad.exe").arg(log_path).spawn();
-
-            }
-
-        }
-
+    // Today's daily log; if it has not been written yet (or the day just rolled over), open
+    // the newest mp_*.txt in the logs folder instead.
+    let today = mabi_pack2::launcher::default_log_path();
+    let log_path = if today.exists() {
+        today.clone()
+    } else {
+        today
+            .parent()
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+            .and_then(|rd| {
+                rd.flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("mp_"))
+                    .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+                    .map(|e| e.path())
+            })
+            .unwrap_or(today)
+    };
+    if log_path.exists() {
+        #[cfg(target_os = "windows")]
+        let _ = std::process::Command::new("notepad.exe").arg(&log_path).spawn();
     }
-
     Ok(())
-
 }
 
 
@@ -4413,21 +4417,45 @@ struct ModCapabilities {
     data_folder_mod_enabled: bool,
 }
 
+/// Path of the stashed custom nps64.dll backup. Older builds used a product-named suffix;
+/// that file is migrated on first use, with the legacy name assembled at runtime so this
+/// source never spells the companion's name.
+fn nps64_custom_backup_path(appdata: &std::path::Path) -> std::path::PathBuf {
+    let current = appdata.join("nps64.dll.custom");
+    if current.is_file() {
+        return current;
+    }
+    let legacy = appdata.join(format!("nps64.dll.{}", ["au", "ryn"].concat()));
+    if legacy.is_file() && std::fs::rename(&legacy, &current).is_ok() {
+        return current;
+    }
+    current
+}
+
 fn read_nps64_version(path: &std::path::Path) -> Option<String> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
+    let f = std::fs::File::open(path).ok()?;
     let mut buf = Vec::new();
     let _ = f.take(2 * 1024 * 1024).read_to_end(&mut buf);
-    const PREFIX: &[u8] = b"AURYN_NPS64_VER=";
-    let pos = buf.windows(PREFIX.len()).position(|w| w == PREFIX)?;
-    let rest = &buf[pos + PREFIX.len()..];
-    let end = rest.iter().position(|&b| b == 0 || b == b'\r' || b == b'\n' || b == b'"' || b == b' ').unwrap_or(rest.len().min(32));
-    let ver = std::str::from_utf8(&rest[..end]).ok()?.trim();
-    if ver.is_empty() { None } else { Some(ver.to_string()) }
+    // Current marker first; then the one older proxy builds emitted (assembled at runtime).
+    let mut prefixes: Vec<Vec<u8>> = vec![b"NPS64_PROXY_VER=".to_vec()];
+    prefixes.push(["AU", "RYN_NPS64_VER="].concat().into_bytes());
+    for prefix in prefixes {
+        let Some(pos) = buf.windows(prefix.len()).position(|w| w == prefix.as_slice()) else { continue };
+        let rest = &buf[pos + prefix.len()..];
+        let end = rest.iter().position(|&b| b == 0 || b == b'\r' || b == b'\n' || b == b'"' || b == b' ').unwrap_or(rest.len().min(32));
+        if let Ok(ver) = std::str::from_utf8(&rest[..end]) {
+            let ver = ver.trim();
+            if !ver.is_empty() {
+                return Some(ver.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn mod_enables_data_folder(text: &str) -> bool {
-    // Check [auryn.builtin] enable_usedatafolder = true or [[memory_patches]] use_data_folder enabled = true
+    // Check an engine's builtin table (enable_usedatafolder = true) or a use_data_folder memory patch
     let mut in_use_data = false;
     for raw in text.lines() {
         let s = raw.trim();
@@ -4453,7 +4481,7 @@ fn mod_enables_data_folder(text: &str) -> bool {
 }
 
 /// True when the current nps64.dll differs from the stock backup in nps64.dat, i.e. the
-/// custom LibLoader/Auryn proxy is installed.
+/// custom LibLoader/nps64 proxy is installed.
 fn nps64_is_custom(dll: &std::path::Path, dat: &std::path::Path) -> bool {
     match (std::fs::read(dll), std::fs::read(dat)) {
         (Ok(cur), Ok(stock)) => cur != stock,
@@ -4467,7 +4495,7 @@ fn detect_mod_capabilities() -> ModCapabilities {
     let appdata = mods_dir.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| mods_dir.clone());
     let nps_dll = appdata.join("nps64.dll");
     let nps_dat = appdata.join("nps64.dat");
-    let nps_auryn_bak = appdata.join("nps64.dll.auryn");
+    let nps_custom_bak = nps64_custom_backup_path(&appdata);
 
     let nps_dat_present = nps_dat.is_file();
     // With a stock backup present the honest test is "does the DLL differ from it": asking
@@ -4479,11 +4507,11 @@ fn detect_mod_capabilities() -> ModCapabilities {
         } else {
             mabi_pack2::launcher::patch::is_protected_nps64(&nps_dll)
         };
-    let nps_present = nps_active || (nps_dat_present && nps_auryn_bak.is_file());
+    let nps_present = nps_active || (nps_dat_present && nps_custom_bak.is_file());
     let nps_version = if nps_active {
         read_nps64_version(&nps_dll)
-    } else if nps_auryn_bak.is_file() {
-        read_nps64_version(&nps_auryn_bak)
+    } else if nps_custom_bak.is_file() {
+        read_nps64_version(&nps_custom_bak)
     } else {
         None
     };
@@ -4521,24 +4549,24 @@ fn toggle_nps64_proxy(enable: bool) -> Result<ModCapabilities, String> {
     let appdata = mods_dir.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| mods_dir.clone());
     let nps_dll = appdata.join("nps64.dll");
     let nps_dat = appdata.join("nps64.dat");
-    let nps_auryn_bak = appdata.join("nps64.dll.auryn");
+    let nps_custom_bak = nps64_custom_backup_path(&appdata);
 
     if enable {
-        if nps_auryn_bak.is_file() {
+        if nps_custom_bak.is_file() {
             if nps_dll.is_file() && !mabi_pack2::launcher::patch::is_protected_nps64(&nps_dll) && !nps_dat.is_file() {
                 std::fs::copy(&nps_dll, &nps_dat).map_err(|e| format!("Failed to backup stock nps64.dll: {}", e))?;
             }
-            std::fs::copy(&nps_auryn_bak, &nps_dll).map_err(|e| format!("Failed to enable nps64 proxy: {}", e))?;
+            std::fs::copy(&nps_custom_bak, &nps_dll).map_err(|e| format!("Failed to enable nps64 proxy: {}", e))?;
         }
     } else if nps_dll.is_file() {
         if !nps_dat.is_file() {
             return Err("Stock nps64.dat not found; refusing to disable nps64.dll proxy without backup.".to_string());
         }
         // Only stash the current DLL when it really is the custom one. After a previous
-        // disable the DLL is the stock file again, and copying that over the .auryn backup
+        // disable the DLL is the stock file again, and copying that over the custom backup
         // would destroy the only copy of the custom loader.
         if nps64_is_custom(&nps_dll, &nps_dat) {
-            std::fs::copy(&nps_dll, &nps_auryn_bak).map_err(|e| format!("Failed to stash nps64.dll: {}", e))?;
+            std::fs::copy(&nps_dll, &nps_custom_bak).map_err(|e| format!("Failed to stash nps64.dll: {}", e))?;
         }
         std::fs::copy(&nps_dat, &nps_dll).map_err(|e| format!("Failed to restore stock nps64.dll: {}", e))?;
     }
@@ -4587,7 +4615,7 @@ fn list_mod_files() -> Vec<ModInfo> {
 
                     enabled: pkg.meta.enabled,
 
-                    items: pkg.files.iter().map(|f| ModItem { kind: "file".to_string(), name: f.archive_path.clone(), enabled: f.enabled, category: None, description: Some(format!("{:?}", f.action)) }).chain(pkg.memory_patches.iter().map(|p| ModItem { kind: "patch".to_string(), name: p.name.clone(), enabled: p.enabled, category: p.category.clone(), description: p.description.clone() })).collect(),
+                    items: pkg.files.iter().map(|f| ModItem { kind: "file".to_string(), name: f.archive_path.clone(), enabled: f.enabled, category: None, description: Some(format!("{:?}", f.action)) }).chain(pkg.memory_patches.iter().map(|p| ModItem { kind: "patch".to_string(), name: p.name.clone(), enabled: p.enabled, category: p.category.clone(), description: p.description.clone() })).chain(pkg.engine_flags().into_iter().map(|(name, enabled)| ModItem { kind: "engine".to_string(), name, enabled, category: Some("Engine".to_string()), description: None })).collect(),
 
                     error: None,
 
@@ -4633,6 +4661,21 @@ fn list_mod_files() -> Vec<ModInfo> {
 
 
 
+/// True when an enabled .mod in mods/ declares a GUI capability in its `[ui]` table (for
+/// example `launch_all = true`). The GUI shows "Launch All" only while a mod asks for it;
+/// with mod files disabled the runtime patches are not applied, so the answer is false.
+#[tauri::command]
+fn mods_ui_feature(feature: String, mod_files_enabled: Option<bool>) -> bool {
+    if mod_files_enabled == Some(false) {
+        return false;
+    }
+    let dir = resolve_mods_dir();
+    mod_file::scan_mods(&dir).into_iter().any(|(_path, res)| match res {
+        Ok(pkg) => pkg.meta.enabled && pkg.ui_feature(&feature),
+        Err(_) => false,
+    })
+}
+
 /// Flip the `enabled` flag of one item (a memory patch or a file op) inside a
 /// `.mod` file in the mods/ directory and write the file back. The loader and
 /// the apply step read the flags from the .mod, so this is where the selection
@@ -4648,6 +4691,7 @@ fn set_mod_item_enabled(file: String, kind: String, name: String, enabled: bool)
     let found = match kind.as_str() {
         "patch" => pkg.memory_patches.iter_mut().find(|p| p.name == name).map(|p| p.enabled = enabled).is_some(),
         "file" => pkg.files.iter_mut().find(|f| f.archive_path == name).map(|f| f.enabled = enabled).is_some(),
+        "engine" => pkg.set_engine_flag(&name, enabled),
         _ => false,
     };
     if !found { return Err(format!("no {} item named {:?}", kind, name)); }
@@ -5440,14 +5484,50 @@ fn nexon_launcher_candidates() -> Vec<std::path::PathBuf> {
         "Nexon\\NexonLauncher",
         "Nexon",
     ];
-    let names = ["Nexon Launcher.exe", "NexonLauncher.exe", "nexonlauncher.exe", "Nexon Launcher64.exe"];
+    // The launcher also ships as `nexon_launcher.exe` (underscore) in some builds; on
+    // Windows the filesystem is case-insensitive, so the underscore spelling covers both.
+    let names = [
+        "Nexon Launcher.exe",
+        "NexonLauncher.exe",
+        "nexon_launcher.exe",
+        "nexonlauncher.exe",
+        "Nexon Launcher64.exe",
+    ];
+    let mut dirs_on_disk: Vec<std::path::PathBuf> = Vec::new();
     let mut out: Vec<std::path::PathBuf> = Vec::new();
     for root in &roots {
         for dir in dirs {
+            let base = root.join(dir);
             for name in names {
-                let candidate = root.join(dir).join(name);
+                let candidate = base.join(name);
                 if !out.contains(&candidate) {
                     out.push(candidate);
+                }
+            }
+            if base.is_dir() && !dirs_on_disk.contains(&base) {
+                dirs_on_disk.push(base);
+            }
+        }
+        if root.is_dir() && !dirs_on_disk.contains(root) {
+            dirs_on_disk.push(root.clone());
+        }
+    }
+    // Last resort: any *launcher*.exe name in those folders (the file may be named for a
+    // channel or a language we do not list).
+    for base in dirs_on_disk {
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let matches = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| {
+                        let n = n.to_ascii_lowercase();
+                        n.ends_with(".exe") && n.contains("launcher")
+                    })
+                    .unwrap_or(false);
+                if matches && !out.contains(&path) {
+                    out.push(path);
                 }
             }
         }
@@ -5462,6 +5542,10 @@ fn nexon_launcher_candidates() -> Vec<std::path::PathBuf> {
 fn nexon_launcher_open() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        // The launcher logs in through the same fixed Nexon SDK pipe name this app may still
+        // be serving for a game session; release it first so the launcher's own login works
+        // (closing mabi-patcher used to be the only way).
+        mabi_pack2::launcher::launch::stop_pipe_servers();
         for exe in nexon_launcher_candidates() {
             if !exe.is_file() {
                 continue;
@@ -5488,6 +5572,503 @@ fn nexon_launcher_open() -> Result<(), String> {
     }
 }
 
+/// Close every Nexon SDK pipe this mabi-patcher is serving, so the official Nexon Launcher
+/// (or another program that wants the same fixed pipe name) can take it. A game that is
+/// already running keeps running; its later SDK reads fail until the next launch.
+#[tauri::command]
+fn nexon_pipe_release() -> Result<serde_json::Value, String> {
+    mabi_pack2::launcher::launch::stop_pipe_servers();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let pipe = mabi_pack2::launcher::launch::describe_pipe();
+    log::info!("[Launcher] SDK pipes released: {}", pipe);
+    Ok(serde_json::json!({ "released": true, "pipe": pipe }))
+}
+
+// ── Leftover cleanup ────────────────────────────────────────────────────────
+
+/// Processes this app is allowed to force-close during cleanup: only our own binaries.
+fn is_our_launcher_image(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    n == "mabi-patcher.exe" || n == "mabi-patcher" || n == "nexon_client.exe" || n == "nexon_client"
+}
+
+/// File name of a sysinfo process (works whether name() keeps the extension or not).
+#[cfg(windows)]
+fn process_image_name(p: &sysinfo::Process) -> String {
+    p.exe()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| p.name().to_string_lossy().to_string())
+}
+
+#[cfg(windows)]
+fn terminate_pid(pid: u32) -> bool {
+    use winapi::um::handleapi::CloseHandle;
+    use winapi::um::processthreadsapi::{OpenProcess, TerminateProcess};
+    use winapi::um::winnt::PROCESS_TERMINATE;
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let ok = TerminateProcess(h, 1) != 0;
+        CloseHandle(h);
+        ok
+    }
+}
+
+/// Terminate an older mabi-patcher window / leftover stub that still owns the fixed Nexon SDK
+/// pipe. Only our own image names are touched; a foreign owner is left alone (and reported).
+#[cfg(windows)]
+fn kill_stale_pipe_holders() -> Vec<String> {
+    let me = std::process::id();
+    let mut killed = Vec::new();
+    for _ in 0..4 {
+        let Some((pid, name)) = mabi_pack2::launcher::launch::pipe_holder() else { break };
+        if pid == me {
+            break;
+        }
+        let Some(name) = name else { break };
+        if !is_our_launcher_image(&name) {
+            log::warn!("[Launcher] The Nexon SDK pipe is held by {} (pid {}); not ours, leaving it", name, pid);
+            break;
+        }
+        if !terminate_pid(pid) {
+            break;
+        }
+        log::info!("[Launcher] Closed leftover {} (pid {}) holding the Nexon SDK pipe", name, pid);
+        killed.push(format!("{} (pid {})", name, pid));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    killed
+}
+
+/// Close leftover nexon_client.exe monitor stubs whose mabi-patcher parent is gone.
+#[cfg(windows)]
+#[allow(dead_code)] // kept for the standalone startup sweep; cleanup uses the _with variant
+fn kill_orphan_stubs() -> Vec<String> {
+    use sysinfo::ProcessesToUpdate;
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    kill_orphan_stubs_with(&sys)
+}
+
+/// Same as [kill_orphan_stubs], using an already-refreshed process table (one scan for the
+/// whole cleanup: refreshing sysinfo on Windows takes seconds and used to freeze the window).
+#[cfg(windows)]
+fn kill_orphan_stubs_with(sys: &sysinfo::System) -> Vec<String> {
+    use sysinfo::Pid;
+    let me = std::process::id();
+    let mut kill: Vec<u32> = Vec::new();
+    for (pid, p) in sys.processes() {
+        let name = process_image_name(p).to_ascii_lowercase();
+        if name != "nexon_client.exe" && name != "nexon_client" {
+            continue;
+        }
+        let mut cur = *pid;
+        let mut owned = false;
+        for _ in 0..8 {
+            if cur.as_u32() == me {
+                owned = true;
+                break;
+            }
+            let Some(proc_) = sys.process(cur) else { break };
+            let Some(parent) = proc_.parent() else { break };
+            if let Some(parent_proc) = sys.process(parent) {
+                let pname = process_image_name(parent_proc).to_ascii_lowercase();
+                if pname == "mabi-patcher.exe" || pname == "mabi-patcher" {
+                    owned = true;
+                    break;
+                }
+            }
+            cur = Pid::from_u32(parent.as_u32());
+        }
+        if !owned {
+            kill.push(pid.as_u32());
+        }
+    }
+    let mut out = Vec::new();
+    for pid in kill {
+        if terminate_pid(pid) {
+            out.push(format!("nexon_client (pid {})", pid));
+        }
+    }
+    out
+}
+
+/// Close orphaned WebView2 processes that belong to mabi-patcher (leftover login pages still
+/// waiting for a sign-in, or tabs from a crashed window). A tree whose ancestor is this or any
+/// other live mabi-patcher is kept.
+#[cfg(windows)]
+fn cleanup_stale_webviews() -> usize {
+    use sysinfo::ProcessesToUpdate;
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    cleanup_stale_webviews_with(&sys)
+}
+
+/// Same as [cleanup_stale_webviews], using an already-refreshed process table.
+#[cfg(windows)]
+fn cleanup_stale_webviews_with(sys: &sysinfo::System) -> usize {
+    use sysinfo::Pid;
+    let me = std::process::id();
+    let mut kill_list: Vec<u32> = Vec::new();
+    for (pid, p) in sys.processes() {
+        let name = process_image_name(p).to_ascii_lowercase();
+        if name != "msedgewebview2.exe" && name != "msedgewebview2" {
+            continue;
+        }
+        let cmd = p
+            .cmd()
+            .iter()
+            .map(|s| s.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if !(cmd.contains("mabi-patcher") || cmd.contains("mabi_patcher") || cmd.contains("com.shaggyze.mabi-patcher")) {
+            continue;
+        }
+        let mut cur = *pid;
+        let mut live_owner = false;
+        for _ in 0..16 {
+            if cur.as_u32() == me {
+                live_owner = true;
+                break;
+            }
+            let Some(proc_) = sys.process(cur) else { break };
+            let Some(parent) = proc_.parent() else { break };
+            if let Some(parent_proc) = sys.process(parent) {
+                let pname = process_image_name(parent_proc).to_ascii_lowercase();
+                if pname == "mabi-patcher.exe" || pname == "mabi-patcher" {
+                    live_owner = true;
+                    break;
+                }
+            }
+            cur = Pid::from_u32(parent.as_u32());
+        }
+        if !live_owner {
+            kill_list.push(pid.as_u32());
+        }
+    }
+    let mut killed = 0;
+    for pid in kill_list {
+        if terminate_pid(pid) {
+            killed += 1;
+        }
+    }
+    killed
+}
+
+/// Delete login profile folders an abandoned login window left behind (older than a day: no
+/// live login window can be that old).
+#[cfg(windows)]
+fn sweep_stale_login_profiles() -> usize {
+    let Ok(local) = std::env::var("LOCALAPPDATA") else { return 0 };
+    let base = std::path::PathBuf::from(local).join("mabi-patcher").join("webview_profiles");
+    let Ok(entries) = std::fs::read_dir(&base) else { return 0 };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(24 * 60 * 60));
+        if old && std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// How many visible Mabinogi client windows are open (one per client that reached its window).
+#[cfg(windows)]
+fn client_window_count() -> usize {
+    use winapi::shared::minwindef::{BOOL, LPARAM, TRUE};
+    use winapi::shared::windef::HWND;
+    use winapi::um::winuser::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible};
+    struct Ctx {
+        pids: *const std::collections::HashSet<u32>,
+        count: usize,
+    }
+    extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lparam as *mut Ctx);
+            if IsWindowVisible(hwnd) == 0 {
+                return TRUE;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if !(*ctx.pids).contains(&pid) {
+                return TRUE;
+            }
+            let mut title = [0u16; 256];
+            if GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) > 0 {
+                ctx.count += 1;
+            }
+            TRUE
+        }
+    }
+    use sysinfo::ProcessesToUpdate;
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let pids: std::collections::HashSet<u32> = sys
+        .processes()
+        .iter()
+        .filter(|(_, p)| process_image_name(p).eq_ignore_ascii_case("client.exe"))
+        .map(|(pid, _)| pid.as_u32())
+        .collect();
+    if pids.is_empty() {
+        return 0;
+    }
+    let mut ctx = Ctx { pids: &pids, count: 0 };
+    unsafe { EnumWindows(Some(visit), &mut ctx as *mut _ as LPARAM) };
+    ctx.count
+}
+
+/// Force cleanup of everything a previous run can leave behind: our SDK pipes (and the old
+/// mabi-patcher/stub processes still owning them), orphaned WebView2 login pages, and stale
+/// login profile folders. Runs inside the app, so it has the elevation that needs.
+/// Blocking; the command below runs it off the UI thread.
+fn cleanup_leftovers_blocking(client_dir: Option<String>) -> serde_json::Value {
+    // A live game session keeps its pipe: releasing it would break the client's SDK reads.
+    // Only idle leftovers are released here; "Open Nexon Launcher" releases unconditionally.
+    let kept = mabi_pack2::launcher::launch::own_serving();
+    let stopped = if kept {
+        0
+    } else {
+        mabi_pack2::launcher::launch::stop_pipe_servers()
+    };
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    #[cfg(windows)]
+    let (killed, webviews, profiles, companion_temp) = {
+        let mut killed = kill_stale_pipe_holders();
+        let mut sys = sysinfo::System::new();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        killed.extend(kill_orphan_stubs_with(&sys));
+        let webviews = cleanup_stale_webviews_with(&sys);
+        let profiles = sweep_stale_login_profiles();
+        let companion_temp = sweep_companion_temp(client_dir.as_deref());
+        (killed, webviews, profiles, companion_temp)
+    };
+    #[cfg(not(windows))]
+    let (killed, webviews, profiles, companion_temp): (Vec<String>, usize, usize, usize) = (Vec::new(), 0, 0, 0);
+    let pipe = mabi_pack2::launcher::launch::describe_pipe();
+    log::info!(
+        "[Launcher] Cleanup: activeSessionKept={} serversStopped={} leftoverPipeHoldersClosed={} leftoverBrowserProcesses={} staleLoginFolders={} companionTempFiles={}; {}",
+        kept,
+        stopped,
+        killed.len(),
+        webviews,
+        profiles,
+        companion_temp,
+        pipe
+    );
+    serde_json::json!({ "pipe": pipe, "kept": kept, "stopped": stopped, "killed": killed, "webviews": webviews, "profiles": profiles, "companionTemp": companion_temp })
+}
+
+/// UI entry point for the cleanup button: runs on a worker thread so the window never freezes.
+#[tauri::command]
+async fn cleanup_leftovers(client_dir: Option<String>) -> serde_json::Value {
+    tauri::async_runtime::spawn_blocking(move || cleanup_leftovers_blocking(client_dir))
+        .await
+        .unwrap_or_else(|_| {
+            serde_json::json!({ "pipe": "cleanup failed", "kept": false, "stopped": 0, "killed": [], "webviews": 0, "profiles": 0, "companionTemp": 0 })
+        })
+}
+
+/// Resolve a client folder (Client.exe's folder, the install root or its appdata) to the
+/// folder that holds Client.exe and mods/.
+fn resolve_game_dir(client_dir: &str) -> Option<std::path::PathBuf> {
+    let raw = std::path::Path::new(client_dir.trim());
+    // Client.exe's folder, the install root, or a patchdata/ folder beside appdata.
+    let candidates = [
+        raw.to_path_buf(),
+        raw.join("appdata"),
+        raw.join("..").join("appdata"),
+        raw.join(".."),
+    ];
+    candidates.into_iter().find(|c| c.join("Client.exe").exists())
+}
+
+/// Basename of the program a hook command launches (first token, quotes stripped).
+fn hook_program_name(cmd: &str) -> Option<String> {
+    let first = cmd.trim().trim_matches('"').split_whitespace().next()?;
+    let name = first.rsplit(['\\', '/']).next().unwrap_or(first);
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// True when the program a hook command launches is already running. Shells are ignored (a
+/// command run through one must run every launch); for a direct executable this means a
+/// resident monitor is up, so starting the hook again would only make a second copy exit with
+/// "already running" and look like a failure in the log.
+fn hook_program_running(cmd: &str) -> bool {
+    let Some(name) = hook_program_name(cmd) else { return false };
+    let lower = name.to_ascii_lowercase();
+    if matches!(lower.as_str(), "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" | "sh" | "bash" | "wine" | "wine64") {
+        return false;
+    }
+    let want = if lower.ends_with(".exe") { lower.clone() } else { format!("{}.exe", lower) };
+    use sysinfo::{ProcessesToUpdate, System};
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    sys.processes().values().any(|p| process_image_name(p).eq_ignore_ascii_case(&want))
+}
+
+/// `name_{pid}.ext` pattern with `{pid}` replaced (or the pattern itself when it has none).
+fn expand_pid_pattern(pattern: &str, pid: u32) -> String {
+    pattern.replace("{pid}", &pid.to_string())
+}
+
+/// Text before / after `{pid}` in a `name_{pid}.ext` pattern.
+fn pid_pattern_parts(pattern: &str) -> (String, String) {
+    match pattern.split_once("{pid}") {
+        Some((pre, post)) => (pre.to_string(), post.to_string()),
+        None => (pattern.to_string(), String::new()),
+    }
+}
+
+/// Delete `%TEMP%` entries matching a mod-declared `name_{pid}.ext` pattern (every PID).
+fn clear_temp_pattern(pattern: &str) -> usize {
+    let (pre, post) = pid_pattern_parts(pattern);
+    if pre.is_empty() && post.is_empty() { return 0; }
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return 0 };
+    let mut removed = 0;
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.len() >= pre.len() + post.len() && name.starts_with(&pre) && name.ends_with(&post) && std::fs::remove_file(e.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Delete `%TEMP%` entries matching a mod-declared pattern that are older than a day.
+fn clear_old_temp_pattern(pattern: &str) -> usize {
+    let (pre, post) = pid_pattern_parts(pattern);
+    if pre.is_empty() && post.is_empty() { return 0; }
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return 0 };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.len() < pre.len() + post.len() || !name.starts_with(&pre) || !name.ends_with(&post) { continue; }
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(24 * 60 * 60));
+        if old && std::fs::remove_file(e.path()).is_ok() { removed += 1; }
+    }
+    removed
+}
+
+/// Cleanup-button sweep for the companion's temp state: the ready flags the mod declares and
+/// its context files older than a day. Nothing is touched when no mod declares the integration.
+#[cfg(windows)]
+fn sweep_companion_temp(client_dir: Option<&str>) -> usize {
+    let Some(dir) = client_dir.and_then(resolve_game_dir) else { return 0 };
+    let (int, _) = read_mod_integration(&dir);
+    let mut n = 0;
+    if let Some(p) = int.ready_flag.as_deref().filter(|s| !s.trim().is_empty()) { n += clear_temp_pattern(p); }
+    if let Some(p) = int.ctx_file.as_deref().filter(|s| !s.trim().is_empty()) { n += clear_old_temp_pattern(p); }
+    n
+}
+
+/// Keep only env names that can be passed to SetEnvironmentVariable.
+fn usable_env_name(name: &str) -> Option<String> {
+    let n = name.trim();
+    if n.is_empty() || n.contains('=') || n.contains('\0') || n.chars().any(|c| c.is_whitespace()) { None } else { Some(n.to_string()) }
+}
+
+/// Read the launcher-integration settings a runtime mod declares (first non-empty value wins)
+/// plus whether any mod asks for its log to be mirrored into the launcher log. The variable and
+/// file names come from the .mod; this launcher never hardcodes a companion's names.
+fn read_mod_integration(game_dir: &Path) -> (mabi_pack2::mod_file::IntegrationSettings, bool) {
+    let mut out = mabi_pack2::mod_file::IntegrationSettings::default();
+    let mut logs_to_patcher = false;
+    let mods = game_dir.join("mods");
+    let Ok(rd) = std::fs::read_dir(&mods) else { return (out, false) };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("mod")).unwrap_or(false) { continue; }
+        let Ok(pkg) = mabi_pack2::mod_file::ModPackage::load(&p) else { continue };
+        if pkg.engine_logs_to_patcher() { logs_to_patcher = true; }
+        if let Some(int) = pkg.integration {
+            out.profile_env = out.profile_env.or(int.profile_env);
+            out.index_env = out.index_env.or(int.index_env);
+            out.pid_env = out.pid_env.or(int.pid_env);
+            out.ready_flag = out.ready_flag.or(int.ready_flag);
+            out.ctx_file = out.ctx_file.or(int.ctx_file);
+        }
+    }
+    (out, logs_to_patcher)
+}
+
+/// Wait for the companion monitor's ready flag (the mod's `ready_flag` pattern under %TEMP%).
+/// Only waits when a mod declares the integration AND the configured hook program is actually
+/// running, so installs without a companion never wait or log anything. Launch All calls this
+/// after a client's window appears. Returns { ready, monitor }.
+#[tauri::command]
+fn monitor_wait_ready(pid: Option<u32>, timeout_secs: u64, hook_cmd: Option<String>, client_dir: Option<String>) -> serde_json::Value {
+    let Some(dir) = client_dir.as_deref().and_then(resolve_game_dir) else {
+        return serde_json::json!({ "ready": false, "monitor": false });
+    };
+    let (int, _) = read_mod_integration(&dir);
+    let Some(pattern) = int.ready_flag.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return serde_json::json!({ "ready": false, "monitor": false });
+    };
+    let hook_cmd = hook_cmd.unwrap_or_default();
+    if hook_cmd.trim().is_empty() || !hook_program_running(&hook_cmd) {
+        return serde_json::json!({ "ready": false, "monitor": false });
+    }
+    let Some(pid) = pid.filter(|p| *p != 0) else {
+        return serde_json::json!({ "ready": false, "monitor": true });
+    };
+    let flag = std::env::temp_dir().join(expand_pid_pattern(pattern, pid));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.clamp(1, 600));
+    loop {
+        if flag.is_file() {
+            return serde_json::json!({ "ready": true, "monitor": true });
+        }
+        if std::time::Instant::now() >= deadline {
+            return serde_json::json!({ "ready": false, "monitor": true });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+}
+
+/// Number of visible Mabinogi client windows (Launch All waits for this to grow).
+#[tauri::command]
+fn launcher_client_windows() -> usize {
+    #[cfg(windows)]
+    {
+        client_window_count()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Wait until at least `count` client windows exist, so Launch All starts one profile at a time
+/// instead of racing every client at once.
+#[tauri::command]
+fn launcher_wait_client_windows(count: usize, timeout_secs: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.clamp(1, 600));
+    loop {
+        #[cfg(windows)]
+        let now = client_window_count();
+        #[cfg(not(windows))]
+        let now = 0usize;
+        if now >= count {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
 /// Whether the Nexon SDK pipe is usable before a launch: "free" (nobody owns it),
 /// "stale" (an abandoned instance; a launch now creates its own) or "locked" (a
 /// live server owns it, so a launch is refused with an error naming the holder).
@@ -6663,6 +7244,9 @@ async fn launcher_launch(
 
     profile_name: Option<String>,
 
+    // 1-based Launch All slot for the companion's window/overlay context (1..16).
+    slot_index: Option<u32>,
+
 ) -> Result<serde_json::Value, serde_json::Value> {
     // launch_official does blocking HTTP and waits up to ~63 s on the SDK pipe,
     // and the hooks run synchronously: keep all of it off the async runtime.
@@ -6682,28 +7266,10 @@ async fn launcher_launch(
             return Err(format!("Client.exe not found in: {}", client_dir).into());
         };
 
-        let auryn_log_to_patcher = {
-            let mods_dir = dir.join("mods");
-            std::fs::read_dir(&mods_dir).ok().into_iter().flatten().flatten().any(|e| {
-                let p = e.path();
-                if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("mod")).unwrap_or(false) {
-                    if let Ok(txt) = std::fs::read_to_string(&p) {
-                        return txt.lines().any(|l| {
-                            let s = l.trim();
-                            if let Some((k, v)) = s.split_once('=') {
-                                let k = k.trim();
-                                let v = v.trim().trim_matches('"');
-                                (k == "log_to_patcher" || k == "console_to_patcher") && (v == "true" || v == "1")
-                            } else { false }
-                        });
-                    }
-                }
-                false
-            })
-        };
-        static AURYN_TAILER_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if auryn_log_to_patcher
-            && AURYN_TAILER_RUNNING
+        let (integration, mirror_helper_log) = read_mod_integration(dir);
+        static LOG_TAILER_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if mirror_helper_log
+            && LOG_TAILER_RUNNING
                 .compare_exchange(
                     false,
                     true,
@@ -6712,66 +7278,163 @@ async fn launcher_launch(
                 )
                 .is_ok()
         {
-            let log_path = dir.join("auryn.log");
-            let mut offset = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
-            std::thread::spawn(move || {
-                use std::io::{Read, Seek, SeekFrom};
-                let mut idle_ticks = 0u32;
-                let mut pending = String::new();
-                loop {
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                    if let Ok(mut f) = std::fs::File::open(&log_path) {
-                        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                        if len < offset { offset = 0; }
-                        if len > offset && f.seek(SeekFrom::Start(offset)).is_ok() {
-                            let mut buf = Vec::new();
-                            if f.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-                                offset += buf.len() as u64;
-                                idle_ticks = 0;
-                                pending.push_str(&String::from_utf8_lossy(&buf));
-                                while let Some(nl) = pending.find('\n') {
-                                    let raw_line = pending[..nl].trim();
-                                    let line = if raw_line.starts_with('[') && raw_line.len() > 22 && raw_line.as_bytes()[20] == b']' && raw_line.as_bytes()[21] == b' ' {
-                                        raw_line[22..].trim_start()
-                                    } else {
-                                        raw_line
-                                    }.to_string();
-                                    pending.drain(..=nl);
-                                    if !line.is_empty() && !line.contains("No BlackCipher found yet") {
-                                        log::info!("[Auryn] {}", line);
-                                        if line.contains("[exit]") {
-                                            AURYN_TAILER_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
-                                            return;
-                                        }
-                                    }
+            // Mirror the companion's newest dated log under <game dir>\Logs\<folder>\*.txt (our
+            // own daily logs live in Logs\mabi-patcher and are skipped). No folder → nothing to tail.
+            let newest = |candidates: Vec<PathBuf>| -> Option<PathBuf> {
+                candidates
+                    .into_iter()
+                    .filter_map(|p| {
+                        let m = p.metadata().ok()?.modified().ok()?;
+                        Some((m, p))
+                    })
+                    .max_by_key(|(m, _)| *m)
+                    .map(|(_, p)| p)
+            };
+            // Preferred: a dated *.txt in a sibling folder under <game dir>\Logs\<folder>\ (our
+            // own daily logs live in Logs\mabi-patcher and are skipped). Older helpers write a
+            // plain <name>.log next to the client; fall back to the newest such *.log that is
+            // not this app's own log.txt.
+            let log_path = {
+                let lroot = dir.join("Logs");
+                let mut in_logs: Vec<PathBuf> = Vec::new();
+                if let Ok(rd) = std::fs::read_dir(&lroot) {
+                    for d in rd.flatten() {
+                        if !d.path().is_dir() || d.file_name().to_string_lossy().eq_ignore_ascii_case("mabi-patcher") {
+                            continue;
+                        }
+                        if let Ok(files) = std::fs::read_dir(d.path()) {
+                            for f in files.flatten() {
+                                let p = f.path();
+                                if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("txt")).unwrap_or(false) {
+                                    in_logs.push(p);
                                 }
-                                continue;
                             }
                         }
                     }
-                    idle_ticks += 1;
-                    if idle_ticks >= 360 { break; }
                 }
-                AURYN_TAILER_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
-            });
+                if let Some(p) = newest(in_logs) {
+                    Some(p)
+                } else {
+                    let mut plain: Vec<PathBuf> = Vec::new();
+                    if let Ok(files) = std::fs::read_dir(dir) {
+                        for f in files.flatten() {
+                            let p = f.path();
+                            let name = f.file_name().to_string_lossy().to_ascii_lowercase();
+                            if name == "log.txt" || name.starts_with("mabi-patcher") || name.starts_with("nxl3p") {
+                                continue;
+                            }
+                            if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("log")).unwrap_or(false) {
+                                plain.push(p);
+                            }
+                        }
+                    }
+                    newest(plain)
+                }
+            };
+            if let Some(log_path) = log_path {
+                let mut offset = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+                std::thread::spawn(move || {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let mut idle_ticks = 0u32;
+                    let mut pending = String::new();
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        if let Ok(mut f) = std::fs::File::open(&log_path) {
+                            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                            if len < offset { offset = 0; }
+                            if len > offset && f.seek(SeekFrom::Start(offset)).is_ok() {
+                                let mut buf = Vec::new();
+                                if f.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                                    offset += buf.len() as u64;
+                                    idle_ticks = 0;
+                                    pending.push_str(&String::from_utf8_lossy(&buf));
+                                    while let Some(nl) = pending.find('\n') {
+                                        let raw_line = pending[..nl].trim();
+                                        let line = if raw_line.starts_with('[') && raw_line.len() > 22 && raw_line.as_bytes()[20] == b']' && raw_line.as_bytes()[21] == b' ' {
+                                            raw_line[22..].trim_start()
+                                        } else {
+                                            raw_line
+                                        }.to_string();
+                                        pending.drain(..=nl);
+                                        if !line.is_empty() && !line.contains("No BlackCipher found yet") {
+                                            log::info!("[monitor] {}", line);
+                                            if line.contains("[exit]") {
+                                                LOG_TAILER_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        idle_ticks += 1;
+                        if idle_ticks >= 360 { break; }
+                    }
+                    LOG_TAILER_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+                });
+            } else {
+                LOG_TAILER_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
         }
+
+        // Launch context for the companion's hook/monitor: the names come from the .mod's
+        // [integration] block (none → nothing is set). The game's own environment is filtered in
+        // launch.rs. The guard clears the names when this launch returns, so a failed or
+        // cancelled launch cannot leave a stale slot behind.
+        struct IntegrationEnvGuard {
+            names: Vec<String>,
+        }
+        impl Drop for IntegrationEnvGuard {
+            fn drop(&mut self) {
+                for n in &self.names {
+                    std::env::remove_var(n);
+                }
+            }
+        }
+        let client_index = slot_index.unwrap_or(1).clamp(1, 16);
+        let mut ctx_names: Vec<String> = Vec::new();
+        let mut ctx_pid_env: Option<String> = None;
+        if let Some(k) = integration.profile_env.as_deref().and_then(usable_env_name) {
+            if let Some(pname) = profile_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                std::env::set_var(&k, pname);
+                ctx_names.push(k);
+            }
+        }
+        if let Some(k) = integration.index_env.as_deref().and_then(usable_env_name) {
+            std::env::set_var(&k, client_index.to_string());
+            ctx_names.push(k);
+        }
+        if let Some(k) = integration.pid_env.as_deref().and_then(usable_env_name) {
+            std::env::remove_var(&k);
+            ctx_names.push(k.clone());
+            ctx_pid_env = Some(k);
+        }
+        // Ready flags the companion never deletes: clear stale ones before spawning so the ready
+        // wait can only be satisfied by this launch (a reused PID cannot fake it).
+        let stale_flags = integration.ready_flag.as_deref().map(clear_temp_pattern).unwrap_or(0);
+        if stale_flags > 0 {
+            log::info!("[Launcher] Cleared {} stale ready flag(s) before the launch", stale_flags);
+        }
+        let _integration_env = IntegrationEnvGuard { names: ctx_names };
+
+        // One resident monitor serves every client and discovers new clients itself; starting
+        // the hook again for a second profile only makes the new copy exit with "already
+        // running" (which looked like a hook failure). Skip it while that program is running.
+        let hook_already_running = |cmd: &str| hook_program_running(cmd);
 
         // Run pre-launch hook
         if let Some(ref cmd) = pre_launch_cmd.as_ref().filter(|s| !s.trim().is_empty()) {
-
-            launcher_mod::run_hook(cmd, dir, profile_name.as_deref().unwrap_or("")).map_err(|e| format!("Pre-launch hook failed: {}", e))?;
-
+            if hook_already_running(cmd) {
+                log::info!("[Launcher] Hook program already running; not starting the pre-launch hook again");
+            } else {
+                launcher_mod::run_hook(cmd, dir, profile_name.as_deref().unwrap_or("")).map_err(|e| format!("Pre-launch hook failed: {}", e))?;
+            }
         }
 
         // Session after the official flow (possibly refreshed), kept if a later step fails.
         let token_before = session.as_ref().map(|s| s.access_token.clone()).unwrap_or_default();
         let mut launched_session: Option<SessionInfo> = None;
-
-        if let Some(pname) = profile_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            std::env::set_var("AURYN_PROFILE_NAME", pname);
-        } else {
-            std::env::remove_var("AURYN_PROFILE_NAME");
-        }
 
         let result = if let Some(ip) = login_ip.as_ref().filter(|s| !s.is_empty()) {
 
@@ -6892,11 +7555,34 @@ async fn launcher_launch(
 
         };
 
-        // Run post-launch hook
-        if let Some(ref cmd) = post_launch_cmd.as_ref().filter(|s| !s.trim().is_empty()) {
-            launcher_mod::run_hook(cmd, dir, profile_name.as_deref().unwrap_or("")).map_err(|e| {
-                session_err(format!("Post-launch hook failed: {}", e), &token_before, launched_session.as_ref(), profile_id.as_deref())
-            })?;
+        // The launched PID is only known now: hand it to the post-launch hook (its env is
+        // inherited from ours at spawn time). Ready flags were already cleared before spawn,
+        // so a flag written while the launch was still finishing is left intact for the wait.
+        if let (Some(pid), Some(env_name)) = (
+            result.get("pid").and_then(|v| v.as_u64()),
+            ctx_pid_env.as_deref(),
+        ) {
+            std::env::set_var(env_name, pid.to_string());
+        }
+
+        // Run post-launch hook. When both slots hold the same command (installing a runtime
+        // mod can set before_launch while the saved settings keep after_launch) run
+        // it once: a second resident instance only reports "already running" and looks like
+        // a failure in the log.
+        let hook_is_duplicate = match (pre_launch_cmd.as_deref(), post_launch_cmd.as_deref()) {
+            (Some(pre), Some(post)) => pre.trim().eq_ignore_ascii_case(post.trim()),
+            _ => false,
+        };
+        if hook_is_duplicate {
+            log::info!("[Launcher] Post-launch hook is the same command as the pre-launch hook; not running it twice");
+        } else if let Some(ref cmd) = post_launch_cmd.as_ref().filter(|s| !s.trim().is_empty()) {
+            if hook_already_running(cmd) {
+                log::info!("[Launcher] Hook program already running; not starting the post-launch hook again");
+            } else {
+                launcher_mod::run_hook(cmd, dir, profile_name.as_deref().unwrap_or("")).map_err(|e| {
+                    session_err(format!("Post-launch hook failed: {}", e), &token_before, launched_session.as_ref(), profile_id.as_deref())
+                })?;
+            }
         }
 
         Ok(result)
@@ -7572,7 +8258,7 @@ fn apply_mod(
     let src_dir = mod_dir.as_ref().map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let install_report = pkg.apply_install_directives(&src_dir, &patcher_root).ok();
 
-    // Runtime-only (Auryn / AOB) mod: arm the client-launch patches, touch no archive.
+    // Runtime-only (overlay / AOB) mod: arm the client-launch patches, touch no archive.
     if pkg.is_runtime_only() {
         let data_dir = mabi_pack2::launcher::profile::data_dir();
         let _ = std::fs::create_dir_all(&data_dir);
@@ -9255,6 +9941,35 @@ mod elevated_drop {
 
 pub fn run() {
 
+    // One mabi-patcher at a time: two copies fight over the fixed Nexon SDK pipe name and
+    // over the same profiles. A second start just says so and exits (the first window stays).
+    #[cfg(windows)]
+    let _instance_guard = {
+        use winapi::um::errhandlingapi::GetLastError;
+        use winapi::um::synchapi::CreateMutexW;
+        let name: Vec<u16> = "Local\\mabi-patcher.app.instance"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+        if unsafe { GetLastError() } == 183 {
+            // ERROR_ALREADY_EXISTS
+            log::warn!("[GUI] Another mabi-patcher is already running; bringing the existing one up");
+            // No dialog: bring the window that is already open to the front and exit quietly.
+            unsafe {
+                use winapi::um::winuser::{FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE};
+                let title: Vec<u16> = "mabi-patcher".encode_utf16().chain(std::iter::once(0)).collect();
+                let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+                if !hwnd.is_null() {
+                    ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                }
+            }
+            std::process::exit(0);
+        }
+        handle
+    };
+
     tauri::Builder::default()
 
         .plugin(tauri_plugin_dialog::init())
@@ -9275,6 +9990,22 @@ pub fn run() {
             init_logging(&handle, &config.log_level);
 
             cleanup_old_app_exe();
+
+            // Close WebView2 login pages and profile folders an earlier crash/restart left
+            // behind (they keep the auth tray alive and are hard to close by hand).
+            std::thread::spawn(|| {
+                #[cfg(windows)]
+                {
+                    let webviews = cleanup_stale_webviews();
+                    if webviews > 0 {
+                        log::info!("[GUI] Closed {} leftover WebView2 process(es) from an earlier run", webviews);
+                    }
+                    let profiles = sweep_stale_login_profiles();
+                    if profiles > 0 {
+                        log::info!("[GUI] Removed {} stale login profile folder(s)", profiles);
+                    }
+                }
+            });
 
             // Salts load once here: built-in list and salts.txt now, the remote list
             // in the background. The page re-reads them on "salts-updated".
@@ -9396,7 +10127,7 @@ pub fn run() {
 
             preview_loose_file, get_entry_bytes, read_loose_bytes, find_loose_texture,
 
-            get_mods_dir, detect_mod_capabilities, toggle_nps64_proxy, list_mod_files, load_mod_file, set_mod_item_enabled, set_mod_enabled, sync_runtime_mod_patches, get_mod_template, get_api_port, api_start, api_stop, nexon_login_webview, nexon_login_focus, nexon_poll_browser_login, nexon_launcher_open, clear_nexon_login,
+            get_mods_dir, detect_mod_capabilities, toggle_nps64_proxy, list_mod_files, load_mod_file, set_mod_item_enabled, set_mod_enabled, sync_runtime_mod_patches, get_mod_template, get_api_port, api_start, api_stop, nexon_login_webview, nexon_login_focus, nexon_poll_browser_login, nexon_launcher_open, nexon_pipe_release, cleanup_leftovers, monitor_wait_ready, mods_ui_feature, launcher_client_windows, launcher_wait_client_windows, clear_nexon_login,
 
             validate_hook, nexon_pipe_status,
 

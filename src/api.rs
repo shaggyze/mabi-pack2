@@ -615,7 +615,7 @@ fn handle_mod_apply(req: &mut Request) -> Response<std::io::Cursor<Vec<u8>>> {
     let src_dir = body["mod_dir"].as_str().map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let install_report = pkg.apply_install_directives(&src_dir, &patcher_root).ok();
 
-    // If this is a runtime-only mod (Auryn style), do NOT require an archive!
+    // If this is a runtime-only mod (overlay style), do NOT require an archive!
     if pkg.is_runtime_only() {
         let count = pkg.memory_patch_count();
         let data_dir = crate::launcher::profile::data_dir();

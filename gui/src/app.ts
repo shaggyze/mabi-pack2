@@ -677,6 +677,7 @@ class App {
 
         this.restoreActivity();
         this.log(this.t("engineInit"), "success");
+        void this.updateLaunchAllVisibility();
         this.runStartupChain();
     }
 
@@ -707,12 +708,16 @@ class App {
         await this.flushApplyMods();
         if (!this.config.launcher_auto_launch) return;
         if (!gameReady) {
-            this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_autolaunch_skip")}`, "warn");
-            return;
+            // The game check could not finish (usually an expired sign-in, or the manifest
+            // server was unreachable). Skipping the launch left autostart doing nothing at
+            // all; launch anyway and let the launch/login path sort it out.
+            this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_autolaunch_check_failed")}`, "warn");
         }
         await this.profilesReady;
         this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_autolaunch")}`, "info");
-        await (this.config.launcher_auto_launch_all ? this.launcherDoLaunchAll() : this.launcherDoLaunch());
+        // Launch All also needs an enabled multi-client mod; otherwise fall back to a single launch.
+        const canMulti = this.config.launcher_auto_launch_all && await this.modsSupportMulticlient();
+        await (canMulti ? this.launcherDoLaunchAll() : this.launcherDoLaunch());
     }
 
     /** Startup mods step: when signed in to the website, install the account's
@@ -2417,6 +2422,23 @@ class App {
         }
     }
 
+    /** True when an enabled .mod declares the `launch_all` GUI capability in its [ui] table. */
+    private async modsSupportMulticlient(): Promise<boolean> {
+        try {
+            return await invoke("mods_ui_feature", {
+                feature: "launch_all",
+                modFilesEnabled: this.config.mod_install_mod_files !== false,
+            }) as boolean;
+        } catch { return false; }
+    }
+
+    /** Launch All only makes sense with an enabled multi-client mod installed. */
+    private async updateLaunchAllVisibility() {
+        const btn = document.getElementById("btn-launcher-launch-all");
+        if (!btn) return;
+        btn.classList.toggle("hidden", !(await this.modsSupportMulticlient()));
+    }
+
     private async refreshModsList() {
         this.syncModsViewUI();
         this.updateModsProfileTarget();
@@ -2493,6 +2515,7 @@ class App {
                             const numId = parseInt(idMatch[1], 10);
                             await this.mirrorToUotiara(numId, swInput.checked);
                         }
+                        void this.updateLaunchAllVisibility();
                         this.scheduleApplyMods();
                     } catch (err) {
                         swInput.checked = m.enabled;
@@ -2544,6 +2567,7 @@ class App {
                             catch (e) { this.log(this.t("mods_toggle_failed", [it.name, String(e)]), "error"); }
                         }
                         updateCount();
+                        void this.updateLaunchAllVisibility();
                         if (m.enabled && (m.mod_type === "runtime" || m.mod_type === "hybrid")) {
                             await invoke("sync_runtime_mod_patches", { modFilesEnabled: this.config.mod_install_mod_files !== false }).catch(() => {});
                         }
@@ -2573,6 +2597,7 @@ class App {
                             await invoke("set_mod_item_enabled", { file: m.file, kind: it.kind, name: it.name, enabled: cb.checked });
                             it.enabled = cb.checked;
                             updateCount();
+                            void this.updateLaunchAllVisibility();
                             if (m.enabled && it.kind === "patch") {
                                 await invoke("sync_runtime_mod_patches", { modFilesEnabled: this.config.mod_install_mod_files !== false }).catch(() => {});
                             }
@@ -2584,7 +2609,7 @@ class App {
                         }
                     });
                     row.append(cb);
-                    row.append(elText("span", "mod-sub-kind", this.t(it.kind === "patch" ? "mod_kind_patch" : "mod_kind_file")));
+                    row.append(elText("span", "mod-sub-kind", this.t(it.kind === "patch" ? "mod_kind_patch" : it.kind === "engine" ? "mod_kind_engine" : "mod_kind_file")));
                     row.append(elText("span", "mod-sub-name", it.name));
                     if (it.category) row.append(elText("span", "mod-tag", it.category));
                     if (it.description) row.append(elText("span", "mod-sub-desc", it.description));
@@ -2597,6 +2622,7 @@ class App {
         } catch (e) {
             if (empty) { empty.textContent = String(e); empty.style.display = ""; }
         }
+        void this.updateLaunchAllVisibility();
     }
 
     /** Catalog source: config override or the website's Mods page. http(s) only. */
@@ -4600,6 +4626,7 @@ class App {
         // Login / logout / launch
         document.getElementById("btn-launcher-login")?.addEventListener("click", () => this.launcherDoLogin());
     document.getElementById("btn-launcher-open-nexon")?.addEventListener("click", () => this.openNexonLauncher());
+    document.getElementById("btn-launcher-release-pipes")?.addEventListener("click", () => this.releaseNexonPipes());
         document.getElementById("btn-launcher-logout")?.addEventListener("click", () => this.launcherDoLogout());
         document.getElementById("btn-launcher-launch")?.addEventListener("click", () => this.launcherDoLaunch());
         document.getElementById("btn-launcher-launch-all")?.addEventListener("click", () => this.launcherDoLaunchAll());
@@ -5738,14 +5765,36 @@ class App {
 
         try {
             this.setLauncherStatus(this.t("launcher_login_popup"), "busy");
-            const inApp = await this.nexonLoginInBrowser();
-            const result = inApp ?? await invoke("nexon_login_webview", {
-                profileId: this.activeProfileId || null,
-                title: this.t("login_window_title"),
-                verifyTitle: this.t("login_window_verify"),
-                // Prefill the account's email so only the password is left to type.
-                email: active?.email || null,
-            }) as any;
+            // The popup window is the primary sign-in: an isolated WebView2 with its own
+            // cookie store and its own completion poll, which closes itself once the
+            // session is captured. The in-app Browser tab flow missed completions and
+            // left its tab open too often, so it is only the fallback when the window
+            // cannot be opened at all.
+            let result: any = null;
+            let popupError: any = null;
+            try {
+                result = await invoke("nexon_login_webview", {
+                    profileId: this.activeProfileId || null,
+                    title: this.t("login_window_title"),
+                    verifyTitle: this.t("login_window_verify"),
+                    // Prefill the account's email so only the password is left to type.
+                    email: active?.email || null,
+                }) as any;
+            } catch (e) {
+                popupError = e;
+            }
+            if (!result) {
+                const popupMsg = this.cleanErr(popupError ?? "");
+                // Closing the window or letting it time out is the user's choice: do not
+                // reopen anything in the Browser tab for that.
+                const userCancelled = /closed without logging in|Timed out waiting/i.test(popupMsg);
+                if (!userCancelled) {
+                    this.log(`${this.t("log_tag_launcher")} login window unavailable (${popupMsg}); trying the in-app browser`, "warn");
+                    const inApp = await this.nexonLoginInBrowser();
+                    if (inApp) result = inApp;
+                }
+                if (!result) throw popupError ?? new Error(popupMsg);
+            }
             this.launcherSession = result.session;
             if (!this.activeProfileId) {
                 const clientDir = await this.resolveDefaultClientDir();
@@ -5846,6 +5895,36 @@ class App {
 
     /** "Open it for me": start the official launcher so the user can sign in there,
      *  then pull the session it writes with the normal import path. */
+    /**
+     * Close this app's Nexon SDK pipes so the Nexon Launcher, or another program that wants the
+     * same fixed pipe name, can take it. A stale holder used to make the launcher's login fail
+     * until mabi-patcher was closed; this is the in-app equivalent.
+     */
+    private async releaseNexonPipes() {
+        const btn = document.getElementById("btn-launcher-release-pipes") as HTMLButtonElement | null;
+        if (btn) btn.disabled = true;
+        try {
+            const res = await invoke("cleanup_leftovers", {
+                clientDir: (document.getElementById("launcher-client-dir") as HTMLInputElement)?.value?.trim() || this.config.patcher_game_path || null,
+            }) as {
+                pipe?: string; kept?: boolean; stopped?: number; killed?: string[]; webviews?: number; profiles?: number; companionTemp?: number;
+            } | null;
+            const killed = res?.killed?.length ?? 0;
+            const webviews = res?.webviews ?? 0;
+            const profiles = res?.profiles ?? 0;
+            let msg = this.t("launcher_cleanup_done", [String(killed), String(webviews), String(profiles)]);
+            if (res?.kept) msg += " — " + this.t("launcher_cleanup_kept");
+            this.setLauncherStatus(msg, "ok");
+            this.log(`${this.t("log_tag_launcher")} ${msg} ${res?.pipe ?? ""}`, "info");
+        } catch (e) {
+            const msg = this.t("launcher_pipes_release_failed", [this.cleanErr(e)]);
+            this.setLauncherStatus(msg, "error");
+            this.log(`${this.t("log_tag_launcher")} ${msg}`, "error");
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
     private async openNexonLauncher() {
         const btn = document.getElementById("btn-launcher-open-nexon") as HTMLButtonElement | null;
         if (btn) btn.disabled = true;
@@ -6014,6 +6093,8 @@ class App {
     }
 
     private suppressReloginPrompt = false;
+    /** Client PID from the last successful launch (for the ready-flag handshake). */
+    private lastLaunchedPid = 0;
     /** One automatic re-login attempt at a time, per profile. */
     private reloginAttempt: Record<string, boolean> = {};
     /** The single red "could not log in again" line is not repeated for this long. */
@@ -6120,6 +6201,11 @@ class App {
         const postLaunchCmd = this.sharedConfig.hooks.after_launch?.trim() || "";
         const launchCmdOverride = (document.getElementById("launch-cmd-override") as HTMLTextAreaElement)?.value?.trim() || "";
         const useNexonLauncher = (document.getElementById("launch-use-nexon-launcher") as HTMLInputElement)?.checked ?? false;
+        // Companion slot: the profile's 1-based position in the list, so its overlay picks the
+        // same window slot/cascade position in single launches and Launch All.
+        const profileSlot = (this.launcherProfiles || []).findIndex((p) => p.id === this.activeProfileId);
+        const slotIndex = profileSlot >= 0 ? Math.min(profileSlot + 1, 16) : 1;
+        this.lastLaunchedPid = 0;
 
         this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_launching_from", [clientDir])}${isCustomServer ? " " + this.t("log_launcher_custom_server_suffix", [this.activeProfileLoginIp]) : ""}`, "info");
         if (preLaunchCmd) this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_pre_launch", [preLaunchCmd])}`, "info");
@@ -6137,6 +6223,7 @@ class App {
                 useNexonLauncher,
                 profileId: this.activeProfileId || null,
                 profileName: this.activeProfileName() || null,
+                slotIndex,
             }) as any;
             if (r.relogin_required) {
                 btn.disabled = false;
@@ -6144,6 +6231,7 @@ class App {
                 if (await this.promptRelogin(this.cleanErr(r.error ?? "") || undefined)) return this.launcherDoLaunch(true);
                 return;
             }
+            this.lastLaunchedPid = Number(r.pid) || 0;
             if (r.session) {
                 // The launch may have refreshed an expired AToken (401 → autologin) — keep it
                 // (and persist the renewed NxLSession expiry on the active profile).
@@ -6205,6 +6293,10 @@ class App {
             this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_no_profiles")}`, "warn");
             return;
         }
+        if (!(await this.modsSupportMulticlient())) {
+            this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_launch_all_unavailable")}`, "warn");
+            return;
+        }
         const allBtn = document.getElementById("btn-launcher-launch-all") as HTMLButtonElement | null;
         if (allBtn) allBtn.disabled = true;
         const prevId = this.activeProfileId;
@@ -6221,12 +6313,45 @@ class App {
                     this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_skip_not_logged_in", [p.name])}`, "warn");
                     continue;
                 }
-                if (launched > 0) {
-                    await new Promise((r) => setTimeout(r, 2500));
-                }
+                let windowsBefore = 0;
+                try { windowsBefore = await invoke("launcher_client_windows") as number; } catch {}
                 this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_launching_profile", [String(i + 1), String(list.length), p.name])}`, "info");
                 await this.launcherDoLaunch();
                 launched++;
+                // One client at a time: wait until this profile's client is actually up before
+                // starting the next. Firing every client at once is the state NGS terminates.
+                try {
+                    const ready = await invoke("launcher_wait_client_windows", {
+                        count: windowsBefore + 1,
+                        timeoutSecs: 180,
+                    }) as boolean;
+                    if (!ready) {
+                        this.log(`${this.t("log_tag_launcher")} ${this.t("launcher_wait_client_timeout")}`, "warn");
+                    }
+                } catch {}
+                // Companion handshake (ready flag): wait until its overlay/payload are in and
+                // the anti-cheat side is armed for this client before starting the next profile.
+                // Only runs when a mod declares the integration and the hook program is running;
+                // installs without a companion skip it instantly and log nothing.
+                const launchedPid = this.lastLaunchedPid;
+                const hookCmd = ((this.sharedConfig.hooks.after_launch || this.sharedConfig.hooks.before_launch || "") || "").trim();
+                if (launchedPid && hookCmd) {
+                    try {
+                        const comp = await invoke("monitor_wait_ready", {
+                            pid: launchedPid,
+                            timeoutSecs: 180,
+                            hookCmd,
+                            clientDir: (document.getElementById("launcher-client-dir") as HTMLInputElement)?.value?.trim() || this.config.patcher_game_path || null,
+                        }) as { ready?: boolean; monitor?: boolean } | null;
+                        if (comp?.monitor) {
+                            if (comp.ready) {
+                                this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_monitor_ready", [String(launchedPid)])}`, "info");
+                            } else {
+                                this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_monitor_timeout", [String(launchedPid)])}`, "warn");
+                            }
+                        }
+                    } catch {}
+                }
             }
             if (prevId) {
                 await this.selectProfile(prevId);
