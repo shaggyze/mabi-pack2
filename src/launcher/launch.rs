@@ -473,6 +473,11 @@ mod wine {
     /// The Windows side writes the (possibly refreshed) session back to the file and
     /// prints [`STARTED_MARKER`] once Client.exe spawned; it also waits for the shim
     /// itself, so this returns only after the ticket was handed over.
+    ///
+    /// The Windows helper is kept resident for the whole session so its Nexon SDK pipe
+    /// server stays alive (it is never run with `--no-wait`). With `wait` this blocks
+    /// until the game exits; without it, returns after `STARTED_MARKER` and lets the
+    /// helper keep serving the pipe in the background.
     pub fn launch(
         session: &mut NexonSession,
         client_exe: &Path,
@@ -542,14 +547,25 @@ mod wine {
             .arg("--client")
             .arg(to_wine_path(wine, client_exe))
             .stdout(std::process::Stdio::piped());
-        if !wait {
-            cmd.arg("--no-wait");
+        // Never pass --no-wait to the Windows helper: with --no-wait it returns from
+        // launch() right after MABI_LAUNCH_STARTED and exits, which kills the resident
+        // watcher that owns the Nexon SDK pipe server — the game then reaches login
+        // without a working SDK pipe (no ticket/config requests can be served).
+        // Instead the helper always stays resident for the session, serving the pipe
+        // until Client.exe exits; the Linux side returns right after
+        // MABI_LAUNCH_STARTED unless the caller asked to wait for the game.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Own process group: Ctrl+C on the CLI (or closing its terminal) must not
+            // take down the resident Wine helper, and with it the SDK pipe.
+            cmd.process_group(0);
         }
         log::info!("Wine launch: {:?}", cmd);
         let mut child = cmd.spawn().map_err(|e| anyhow!("failed to run {}: {}", wine, e))?;
         let mut started: Option<LaunchInfo> = None;
-        if let Some(out) = child.stdout.take() {
-            let mut lines = std::io::BufReader::new(out).lines();
+        let mut lines = child.stdout.take().map(|out| std::io::BufReader::new(out).lines());
+        if let Some(lines) = lines.as_mut() {
             for line in lines.by_ref().map_while(Result::ok) {
                 match parse_started_line(&line) {
                     Some(mut info) if started.is_none() => {
@@ -568,15 +584,27 @@ mod wine {
                     }
                 }
             }
-            if started.is_some() && !wait {
-                // Don't block on the pipe (anything the game side still holds open);
-                // keep forwarding the child's last lines in the background so its
-                // writes don't fail, and just wait for the child itself.
+        }
+        if !wait {
+            if let Some(mut info) = started {
+                // The Windows helper keeps serving the SDK pipe in the background;
+                // drain its output and reap it, but return now.
                 std::thread::spawn(move || {
-                    for line in lines.map_while(Result::ok) {
-                        println!("{}", line);
+                    if let Some(lines) = lines {
+                        for line in lines.map_while(Result::ok) {
+                            println!("{}", line);
+                        }
+                    }
+                    match child.wait() {
+                        Ok(status) if !status.success() => {
+                            log::warn!("Wine helper exited with {} after the launch", status)
+                        }
+                        Ok(_) => {}
+                        Err(e) => log::warn!("Could not reap the Wine helper: {}", e),
                     }
                 });
+                info.session_expires_in = session.refreshed_expires_in;
+                return Ok(info);
             }
         }
         let status = child.wait()?;
@@ -596,17 +624,70 @@ mod wine {
     }
 
     /// Linux path → Windows path inside the prefix (`winepath -w`, else Z:\...).
+    ///
+    /// Only a `winepath` belonging to the same Wine as `wine` is used. When
+    /// `MABI_WINE` is a wrapper script (e.g. a Proton launcher) there is no
+    /// sibling `winepath`; falling back to `winepath` from `PATH` would run a
+    /// *different* Wine build against the game's prefix — starting a second
+    /// wineserver and letting Wine's prefix upgrade rewrite system DLLs and the
+    /// registry while the game is starting. In that case use the plain `Z:\`
+    /// mapping (which the Windows side understands) instead.
     fn to_wine_path(wine: &str, p: &Path) -> String {
-        let winepath = Path::new(wine).with_file_name("winepath");
-        let tool = if winepath.exists() { winepath } else { PathBuf::from("winepath") };
-        if let Ok(out) = std::process::Command::new(tool).arg("-w").arg(p).output() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if out.status.success() && !s.is_empty() {
-                return s;
+        let runner = Path::new(wine);
+        let parent = runner.parent().filter(|d| !d.as_os_str().is_empty());
+        let tool = match parent {
+            Some(dir) => {
+                let candidate = dir.join("winepath");
+                candidate.exists().then_some(candidate)
+            }
+            // Bare runner name (`wine`, `wine64`, …): its winepath is next on PATH.
+            None => Some(PathBuf::from("winepath")),
+        };
+        if let Some(tool) = tool {
+            if let Ok(out) = std::process::Command::new(&tool).arg("-w").arg(p).output() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if out.status.success() && !s.is_empty() {
+                    return s;
+                }
             }
         }
         let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         format!("Z:{}", abs.display()).replace('/', "\\")
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn wrapper_runner_does_not_fall_back_to_system_winepath() {
+            // MABI_WINE is usually a wrapper script (e.g. proton-wine) with no
+            // sibling winepath; PATH's winepath may be a different Wine build,
+            // so the Z:\ mapping must be used instead of running it.
+            let p = std::env::temp_dir().join(format!("mabi to-wine-path-{}.json", std::process::id()));
+            let out = to_wine_path("/nonexistent-mabi-dir/proton-wine", &p);
+            assert!(out.starts_with("Z:\\"), "got {out}");
+            assert!(out.ends_with(".json"), "got {out}");
+            assert!(!out.contains('/'), "got {out}");
+        }
+
+        #[test]
+        fn sibling_winepath_is_preferred() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("mabi-to-wine-path-bin-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let runner = dir.join("fake-wine");
+            std::fs::write(&runner, "#!/bin/sh\nexit 0\n").unwrap();
+            let wp = dir.join("winepath");
+            std::fs::write(&wp, "#!/bin/sh\necho 'C:\\\\Fake\\\\Path'\n").unwrap();
+            let mut perm = std::fs::metadata(&wp).unwrap().permissions();
+            perm.set_mode(0o755);
+            std::fs::set_permissions(&wp, perm).unwrap();
+            let out = to_wine_path(runner.to_str().unwrap(), Path::new("/tmp/mabi-session.json"));
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(out, "C:\\Fake\\Path");
+        }
     }
 }
 
