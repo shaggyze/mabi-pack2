@@ -146,7 +146,3 @@ name = "crack_propdb"
 path = "src/bin/crack_propdb.rs"
 required-features = ["debug"]
 
-[[bin]]
-name = "test_propdb_key"
-path = "src/bin/test_propdb_key.rs"
-required-features = ["debug"]
