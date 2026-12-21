@@ -2468,6 +2468,21 @@ class App {
         btn.classList.toggle("hidden", !(await this.modsSupportMulticlient()));
     }
 
+    /** Write .mod parse/read errors shown in the Mods list to the Logs console.
+     *  Called when the Mods tab opens (and on refresh while it is open) so a bad
+     *  .mod is visible in the console, not only in its list row. */
+    private logModParseErrors() {
+        document.querySelectorAll("#mods-list .mod-item-err").forEach(el => {
+            const row = el.closest(".mod-item");
+            const name = row?.querySelector(".mod-item-name")?.textContent || "mod";
+            const message = el.textContent || "";
+            const key = name + "|" + message;
+            if (!message || this.modParseWarned.has(key)) return;
+            this.modParseWarned.add(key);
+            this.log(this.t("log_mod_parse_failed", [name, message]), "error");
+        });
+    }
+
     private async refreshModsList() {
         this.syncModsViewUI();
         this.updateModsProfileTarget();
@@ -2783,6 +2798,7 @@ class App {
             this.log(this.t("log_mods_list_failed", [String(e)]), "error");
             if (empty) { empty.textContent = String(e); empty.style.display = ""; }
         }
+        if (document.getElementById("mods")?.classList.contains("active")) this.logModParseErrors();
         void this.updateLaunchAllVisibility();
     }
 
@@ -3331,6 +3347,8 @@ class App {
     private modsPrepared: Promise<ModsPrepareReport | null> = Promise.resolve(null);
     /** The Mods tab's first community sync; it can download mods at startup. */
     private communityFirstSync: Promise<void> = Promise.resolve();
+    /** .mod row errors already written to the Logs console this session. */
+    private modParseWarned = new Set<string>();
 
     /** Rebuild the game's uotiara_00001.it 3 s after the last mod change, so a
      *  sync of many mods builds it once. */
@@ -6552,6 +6570,7 @@ class App {
                 // it must be hidden by hand when another tab shows.
                 if (tab === "browser") this.showBrowserTab();
                 else this.hideBrowserTab();
+                if (tab === "mods") this.logModParseErrors();
             });
         });
 
