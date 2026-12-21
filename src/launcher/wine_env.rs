@@ -1209,7 +1209,8 @@ mod tests {
         let s = resolve(Some(&home.join(".wine/drive_c/Nexon/Library/mabinogi/appdata/Client.exe")), &c);
         assert_eq!(s.kind, RunnerKind::Wine);
         assert_eq!(s.source, "auto:wine");
-        assert_eq!(s.runner, wine.display().to_string());
+        // Compare as paths: Windows keeps the separator style used in the joined path.
+        assert_eq!(norm(Path::new(&s.runner)), norm(&wine));
         assert_eq!(s.prefix, norm(&home.join(".wine")));
         assert!(s.ready, "missing: {:?}", s.missing);
         assert_eq!(missing_error(&s), None);
