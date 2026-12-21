@@ -59,7 +59,7 @@ Detailed documentation is in [docs/](docs/README.md).
   - A saved ignore list protects your own files from being overwritten.
 - **Launch** without the Nexon Launcher. Maintenance and region blocks are reported before the game starts.
 - **Launch All**: starts every signed-in profile one at a time. A community mod can declare Launch All support and a `launch_all_env`; the launcher sets that variable during Launch All so the mod's overlay can tile the clients into screen quadrants.
-- **Window memory**: remembers the main window position and size across restarts on Windows and Linux.
+- **Window memory**: remembers the main window position and size across restarts on Windows and Linux (stored in `config.json` with the other settings).
 - **Four hooks**: commands that run before patch, after patch, before launch and after launch. The hooks and the ignore list are shared by the desktop app, the CLI and the REST API.
 - **News**: the Nexon Mabinogi news feed on the Dashboard and in the CLI.
 - **Private servers**: launch with a custom login IP and port.

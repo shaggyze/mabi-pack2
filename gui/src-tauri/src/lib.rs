@@ -426,6 +426,12 @@ struct Config {
 
     parallel_ops: bool,
 
+    /// Last main-window position/size, stored with the other settings in config.json
+    /// (previously a separate window_state.json file). Written by the window-state
+    /// writer and preserved across settings saves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_state: Option<window_state::WindowState>,
+
 }
 
 
@@ -548,6 +554,8 @@ impl Default for Config {
             mod_install_mod_files: true,
 
             parallel_ops: true,
+
+            window_state: None,
 
         }
 
@@ -881,11 +889,11 @@ fn set_portable_mode(app: tauri::AppHandle, enable: bool) -> Result<(), String> 
 fn reset_config(app: tauri::AppHandle) {
 
     let path = get_config_path(&app);
+    let _guard = config_write_guard();
+    let _ = fs::remove_file(legacy_window_state_path(&path));
 
-    if let Ok(content) = serde_json::to_string_pretty(&Config::default()) {
-
-        let _ = fs::write(path, content);
-
+    if let Err(e) = write_config_file(&path, &Config::default()) {
+        warn!("[GUI] Could not reset config at {}: {}", path.display(), e);
     }
 
 }
@@ -930,10 +938,18 @@ fn save_config(app: tauri::AppHandle, mut config: Config) {
         config.post_patch_cmd.clear();
     }
 
-    if let Ok(content) = serde_json::to_string_pretty(&config) {
+    let _guard = config_write_guard();
 
-        let _ = fs::write(path, content);
+    // The window-state writer owns window_state; keep the newest geometry from disk so
+    // a settings save from a stale frontend copy cannot roll it back.
+    if let Some(old) = read_config_file(&path) {
+        if old.window_state.is_some() {
+            config.window_state = old.window_state;
+        }
+    }
 
+    if let Err(e) = write_config_file(&path, &config) {
+        warn!("[GUI] Could not save config to {}: {}", path.display(), e);
     }
 
 }
@@ -3611,10 +3627,72 @@ fn get_app_exe_dir() -> String {
 
 // -- Main window geometry persistence -----------------------------------------
 
-/// The window state file lives next to config.json: in the exe folder in
-/// portable mode, otherwise in the app config dir (same lookup as the config).
-fn window_state_path(app: &tauri::AppHandle) -> PathBuf {
-    get_config_path(app).with_file_name("window_state.json")
+/// Serializes writes to config.json (settings saves and window-geometry saves).
+static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn config_write_guard() -> std::sync::MutexGuard<'static, ()> {
+    CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Path of the old standalone window-state file, kept only for one-time migration.
+fn legacy_window_state_path(config_path: &std::path::Path) -> std::path::PathBuf {
+    config_path.with_file_name("window_state.json")
+}
+
+/// Read config.json without falling back to defaults; used by the window-state helpers
+/// and by save_config so a settings save keeps the latest on-disk geometry.
+fn read_config_file(path: &std::path::Path) -> Option<Config> {
+    fs::read_to_string(path).ok().and_then(|text| serde_json::from_str::<Config>(&text).ok())
+}
+
+/// Write config.json atomically (pretty JSON, same format as the settings save).
+fn write_config_file(path: &std::path::Path, config: &Config) -> std::io::Result<()> {
+    let content = serde_json::to_string_pretty(config)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    window_state::write_text_atomic(path, &content)
+}
+
+/// Save the main-window geometry into config.json under window_state, keeping all
+/// other settings intact. If config.json exists but cannot be parsed, leave it alone.
+fn persist_window_state(config_path: &std::path::Path, state: &window_state::WindowState) -> std::io::Result<()> {
+    let _guard = config_write_guard();
+    let mut config = match fs::read_to_string(config_path) {
+        Ok(text) => serde_json::from_str::<Config>(&text).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("config.json is not valid: {}", e))
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        Err(e) => return Err(e),
+    };
+    config.window_state = Some(*state);
+    write_config_file(config_path, &config)
+}
+
+/// Load the saved window geometry from config.json. A pre-migration standalone
+/// window_state.json beside it is imported once and removed.
+fn load_window_state(config_path: &std::path::Path) -> Option<window_state::WindowState> {
+    let legacy = legacy_window_state_path(config_path);
+    if let Some(config) = read_config_file(config_path) {
+        if let Some(state) = config.window_state {
+            if legacy.is_file() {
+                let _ = fs::remove_file(&legacy);
+            }
+            return Some(state);
+        }
+    }
+    let state = window_state::load(&legacy)?;
+    // Migrate into config.json. Never overwrite a config that exists but cannot be
+    // parsed (a corrupt file may still be recoverable by hand).
+    let parsed = read_config_file(config_path);
+    let mut config = match parsed {
+        Some(c) => c,
+        None if !config_path.exists() => Config::default(),
+        None => return Some(state),
+    };
+    config.window_state = Some(state);
+    if write_config_file(config_path, &config).is_ok() {
+        let _ = fs::remove_file(&legacy);
+    }
+    Some(state)
 }
 
 const WINDOW_STATE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
@@ -3635,9 +3713,10 @@ struct WindowStateWriterInner {
     stop: bool,
 }
 
-/// Debounced writer for the window state file. One background thread waits for
-/// move/resize events to settle, then captures and writes the geometry; close,
-/// hide and exit flush synchronously and supersede any older queued write.
+/// Debounced writer for the main-window geometry stored in config.json. One
+/// background thread waits for move/resize events to settle, then captures and
+/// writes the geometry; close, hide and exit flush synchronously and supersede
+/// any older queued write.
 struct WindowStateWriter {
     path: PathBuf,
     app: tauri::AppHandle,
@@ -3700,7 +3779,7 @@ impl WindowStateWriter {
             return;
         }
         guard.last_written_seq = seq;
-        if let Err(e) = window_state::write_atomic(&self.path, state) {
+        if let Err(e) = persist_window_state(&self.path, state) {
             warn!("[GUI] Could not save window state to {}: {}", self.path.display(), e);
         }
     }
@@ -3907,9 +3986,9 @@ fn flush_window_state(app: &tauri::AppHandle, allow_capture: bool) {
 /// tauri.conf.json. Also starts the debounced writer.
 fn restore_main_window_state(app: &tauri::AppHandle) {
     let Some(window) = app.get_window("main") else { return };
-    let path = window_state_path(app);
+    let config_path = get_config_path(app);
     let monitors = window_monitor_areas(&window);
-    let saved = window_state::load(&path);
+    let saved = load_window_state(&config_path);
     let mut cache = WindowGeometryCache {
         normal: None,
         maximized: false,
@@ -3949,7 +4028,7 @@ fn restore_main_window_state(app: &tauri::AppHandle) {
         // rectangle to return to on the next start.
         cache.normal = capture_normal_geometry(&window);
     }
-    let writer = WindowStateWriter::new(path, app.clone());
+    let writer = WindowStateWriter::new(config_path, app.clone());
     writer.spawn();
     app.manage(WindowStateManager {
         cache: Mutex::new(cache),

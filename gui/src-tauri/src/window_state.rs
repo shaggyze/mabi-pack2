@@ -14,8 +14,9 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Version of the on-disk schema. A file written by a different version is
-/// ignored (first-run defaults apply) instead of being misread; the next save
+/// Version of the saved geometry schema (stored under `window_state` in
+/// config.json). A value written by a different version is ignored
+/// (first-run defaults apply) instead of being misread; the next save
 /// rewrites it in the current format.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -330,16 +331,15 @@ pub fn load(path: &Path) -> Option<WindowState> {
     WindowState::parse(&text)
 }
 
-/// Atomically write the state file: a unique temporary file in the same
-/// directory is written, flushed and renamed over the target, so a crash
-/// mid-write can never leave a half-written (or truncated) state file.
-pub fn write_atomic(path: &Path, state: &WindowState) -> io::Result<()> {
+/// Atomically write text (config.json or a legacy state file): a unique temporary
+/// file in the same directory is written, flushed and renamed over the target, so a
+/// crash mid-write can never leave a half-written (or truncated) file.
+pub fn write_text_atomic(path: &Path, json: &str) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "window state path has no directory"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "state path has no directory"))?;
     fs::create_dir_all(parent)?;
-    let json = state.to_json();
     let tmp = parent.join(format!(
         ".window_state.{}.{}.tmp",
         std::process::id(),
@@ -740,7 +740,7 @@ mod tests {
     }
 
     #[test]
-    fn write_atomic_roundtrip_and_replace() {
+    fn write_text_atomic_roundtrip_and_replace() {
         let path = temp_state_path("roundtrip");
         let saved = WindowState {
             version: SCHEMA_VERSION,
@@ -752,7 +752,7 @@ mod tests {
             outer_height: Some(882),
             maximized: false,
         };
-        write_atomic(&path, &saved).unwrap();
+        write_text_atomic(&path, &saved.to_json()).unwrap();
         assert_eq!(load(&path), Some(saved));
         // Only the final file plus the parent directory remains (temp renamed away).
         let entries: Vec<_> = fs::read_dir(path.parent().unwrap())
@@ -764,7 +764,7 @@ mod tests {
         // Replace an existing file; a corrupt old file is overwritten too.
         fs::write(&path, b"garbage").unwrap();
         let updated = WindowState { width: 900, height: 700, ..saved };
-        write_atomic(&path, &updated).unwrap();
+        write_text_atomic(&path, &updated.to_json()).unwrap();
         assert_eq!(load(&path), Some(updated));
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
