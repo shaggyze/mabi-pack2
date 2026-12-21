@@ -27,6 +27,12 @@ use std::path::{Path, PathBuf};
 
 use super::auth::{self, NexonSession, API_BASE};
 
+/// Offline launch mode is for tests only: release binaries ignore MABI_OFFLINE_TEST
+/// so an environment variable cannot bypass the Nexon passport/config exchange.
+fn offline_test_enabled() -> bool {
+    cfg!(any(debug_assertions, test)) && std::env::var("MABI_OFFLINE_TEST").is_ok()
+}
+
 pub const STUB_FLAG: &str = "--nxl3p-stub";
 /// Fixed-name %TEMP% ticket file of older builds; a leftover is deleted at launch.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -391,7 +397,12 @@ pub fn launch_official_with(
         }
         // Only a Nexon-signed client gets the ticket; held open until it has started.
         let _verified = super::signature::verify_nexon_client(client_exe)?;
-        let (passport, args, patch_available) = if let (Some(p), Some(a)) = (
+        let (passport, args, patch_available) = if offline_test_enabled() {
+            let p = std::env::var("MABI_OFFLINE_PASSPORT").unwrap_or_else(|_| "MOCK_OFFLINE_PASSPORT_12345".to_string());
+            let a = vec![format!("/P:{}", p)];
+            log::info!("MABI_OFFLINE_TEST active: using mock passport and args");
+            (p, a, false)
+        } else if let (Some(p), Some(a)) = (
             session.pre_launch_passport.take(),
             session.pre_launch_args.take(),
         ) {
@@ -466,9 +477,14 @@ pub fn parse_started_line(line: &str) -> Option<LaunchInfo> {
 mod wine {
     use super::*;
 
-    /// Run `wine mabi-patcher.exe launch --session-file … --client …`.
-    /// Env: MABI_WINE_EXE (Windows mabi-patcher.exe, default: next to this binary),
-    ///      MABI_WINE or WINE (wine runner, default `wine`), WINEPREFIX (the game's prefix).
+    /// How long to wait for the helper's started marker before giving up on it.
+    const STARTED_MARKER_TIMEOUT_MS: u64 = 240_000;
+
+    /// Run `<runner> mabi-patcher.exe launch --session-file … --client …`.
+    /// The runner, prefix and Windows helper come from wine_env detection: process
+    /// env (MABI_WINE / WINE / MABI_WINE_KIND / WINEPREFIX / STEAM_COMPAT_DATA_PATH /
+    /// MABI_WINE_EXE), the installer's wine.env, then auto-detection (Proton, Wine,
+    /// helper next to this binary). See `launcher::wine_env`.
     ///
     /// The Windows side writes the (possibly refreshed) session back to the file and
     /// prints [`STARTED_MARKER`] once Client.exe spawned; it also waits for the shim
@@ -484,25 +500,40 @@ mod wine {
         wait: bool,
         on_started: &dyn Fn(&LaunchInfo, &NexonSession),
     ) -> Result<LaunchInfo> {
-        let exe = std::env::var_os("MABI_WINE_EXE").map(PathBuf::from).unwrap_or_else(|| {
-            std::env::current_exe().unwrap_or_default().with_file_name("mabi-patcher.exe")
-        });
-        if !exe.exists() {
-            return Err(anyhow!(
-                "Launching under Linux needs the Windows mabi-patcher.exe (run inside the game's Wine prefix). \
-                 Put it next to this binary or set MABI_WINE_EXE, and set WINEPREFIX to the game's prefix."
-            ));
+        let setup = crate::launcher::wine_env::detect(Some(client_exe));
+        if let Some(msg) = crate::launcher::wine_env::missing_error(&setup) {
+            return Err(anyhow!("{}", msg));
         }
-        let wine = wine_runner();
+        let exe = setup.helper.clone().expect("missing_error checked the helper");
+        if let Err(e) = crate::launcher::wine_env::ensure_prefix(&setup) {
+            return Err(anyhow!("Could not prepare the Wine/Proton prefix: {}", e));
+        }
+        log::info!(
+            "Wine setup: kind={} runner={} args={:?} prefix={} compat={:?} source={}",
+            setup.kind.as_str(),
+            setup.runner,
+            setup.runner_args,
+            setup.prefix.display(),
+            setup.compat_data.as_ref().map(|p| p.display().to_string()),
+            setup.source
+        );
 
         // Perform Nexon HTTPS auth/config requests natively on Linux so the Wine
-        // child doesn't have to rely on Wine's Schannel/TLS stack.
-        let passport = auth::prepare_launch(session)?;
-        let config = fetch_launch_config_mut(session)?;
-        let args = config.build_args(&passport);
+        // child doesn't have to rely on Wine's Schannel/TLS stack (or offline test mode).
+        let (passport, args, patch_available) = if offline_test_enabled() {
+            let p = std::env::var("MABI_OFFLINE_PASSPORT").unwrap_or_else(|_| "MOCK_OFFLINE_PASSPORT_12345".to_string());
+            let a = vec![format!("/P:{}", p)];
+            log::info!("MABI_OFFLINE_TEST active: using mock passport and args");
+            (p, a, false)
+        } else {
+            let passport = auth::prepare_launch(session)?;
+            let config = fetch_launch_config_mut(session)?;
+            let args = config.build_args(&passport);
+            (passport, args, config.patch_available)
+        };
         session.pre_launch_passport = Some(passport);
         session.pre_launch_args = Some(args);
-        session.pre_launch_patch_available = Some(config.patch_available);
+        session.pre_launch_patch_available = Some(patch_available);
 
         // Hand the session over through a private, freshly created temp file.
         let nanos = std::time::SystemTime::now()
@@ -516,7 +547,7 @@ mod wine {
             let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file)?;
             f.write_all(serde_json::to_string(session)?.as_bytes())?;
         }
-        let result = run_child(session, &wine, &exe, &file, client_exe, wait, on_started);
+        let result = run_child(session, &setup, &exe, &file, client_exe, wait, on_started);
         session.pre_launch_passport = None;
         session.pre_launch_args = None;
         session.pre_launch_patch_available = None;
@@ -526,7 +557,7 @@ mod wine {
 
     fn run_child(
         session: &mut NexonSession,
-        wine: &str,
+        setup: &crate::launcher::wine_env::WineSetup,
         exe: &Path,
         file: &Path,
         client_exe: &Path,
@@ -539,21 +570,35 @@ mod wine {
             Ok(back) => session.merge_from(&back),
             Err(e) => log::warn!("Could not read the session back from the Wine side: {}", e),
         };
-        let mut cmd = std::process::Command::new(wine);
-        cmd.arg(exe)
+        let mut cmd = std::process::Command::new(&setup.runner);
+        cmd.args(&setup.runner_args)
+            .arg(exe)
             .arg("launch")
             .arg("--session-file")
-            .arg(to_wine_path(wine, file))
+            .arg(to_wine_path(&setup.runner, file))
             .arg("--client")
-            .arg(to_wine_path(wine, client_exe))
+            .arg(to_wine_path(&setup.runner, client_exe))
             .stdout(std::process::Stdio::piped());
+        crate::launcher::wine_env::apply_to_command(setup, &mut cmd);
+        // "Client.exe started" handshake: the helper writes a marker file (env
+        // MABI_PATCHER_STARTED_FILE, a Windows path) in addition to printing
+        // MABI_LAUNCH_STARTED. Its stdout does not reliably reach us under Wine — with
+        // Proton the Wine console takes it (/proc/<helper>/fd/1 is /dev/null), so
+        // gating on stdout would block until the game exits.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let started_marker = std::env::temp_dir().join(format!("mabi-started-{}-{}.txt", std::process::id(), nanos));
+        let _ = std::fs::remove_file(&started_marker);
+        cmd.env("MABI_PATCHER_STARTED_FILE", to_wine_path(&setup.runner, &started_marker));
         // Never pass --no-wait to the Windows helper: with --no-wait it returns from
         // launch() right after MABI_LAUNCH_STARTED and exits, which kills the resident
         // watcher that owns the Nexon SDK pipe server — the game then reaches login
         // without a working SDK pipe (no ticket/config requests can be served).
         // Instead the helper always stays resident for the session, serving the pipe
-        // until Client.exe exits; the Linux side returns right after
-        // MABI_LAUNCH_STARTED unless the caller asked to wait for the game.
+        // until Client.exe exits; the Linux side returns right after the started
+        // marker unless the caller asked to wait for the game.
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -562,50 +607,122 @@ mod wine {
             cmd.process_group(0);
         }
         log::info!("Wine launch: {:?}", cmd);
-        let mut child = cmd.spawn().map_err(|e| anyhow!("failed to run {}: {}", wine, e))?;
-        let mut started: Option<LaunchInfo> = None;
-        let mut lines = child.stdout.take().map(|out| std::io::BufReader::new(out).lines());
-        if let Some(lines) = lines.as_mut() {
-            for line in lines.by_ref().map_while(Result::ok) {
-                match parse_started_line(&line) {
-                    Some(mut info) if started.is_none() => {
-                        merge_back(session);
-                        info.executable = client_exe.display().to_string();
-                        info.session_expires_in = session.refreshed_expires_in;
-                        on_started(&info, session);
-                        started = Some(info);
-                        if !wait {
-                            break;
+        let mut child = cmd.spawn().map_err(|e| anyhow!("failed to run {}: {}", setup.runner, e))?;
+        // Forward the helper's output without blocking the handshake. The started line is
+        // reported through the marker file first, but older helpers (or a wrapper that
+        // drops MABI_PATCHER_STARTED_FILE) only print it on stdout; keep that copy as a
+        // fallback so both helper versions work.
+        let stdout_started: std::sync::Arc<std::sync::Mutex<Option<LaunchInfo>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut out_thread = child.stdout.take().map(|out| {
+            let slot = stdout_started.clone();
+            std::thread::spawn(move || {
+                for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                    if let Some(info) = parse_started_line(&line) {
+                        if let Ok(mut g) = slot.lock() {
+                            if g.is_none() {
+                                *g = Some(info);
+                            }
                         }
-                    }
-                    _ => {
+                    } else {
                         println!("{}", line);
                         let _ = std::io::stdout().flush();
                     }
                 }
+            })
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(STARTED_MARKER_TIMEOUT_MS);
+        let mut started: Option<LaunchInfo> = None;
+        let mut exited_early = false;
+        let take_started = |from_marker: Option<LaunchInfo>| -> Option<LaunchInfo> {
+            from_marker.or_else(|| stdout_started.lock().ok().and_then(|g| g.clone()))
+        };
+        let marker_line = || -> Option<LaunchInfo> {
+            std::fs::read_to_string(&started_marker).ok().and_then(|text| text.lines().find_map(parse_started_line))
+        };
+        let mut accept_started = |mut info: LaunchInfo| -> LaunchInfo {
+            merge_back(session);
+            info.executable = client_exe.display().to_string();
+            info.session_expires_in = session.refreshed_expires_in;
+            on_started(&info, session);
+            info
+        };
+        loop {
+            if let Some(info) = take_started(marker_line()) {
+                started = Some(accept_started(info));
+                break;
             }
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => {
+                    exited_early = true;
+                    // Drain the helper's last output, then check for a started line
+                    // that arrived just before it exited.
+                    if let Some(h) = out_thread.take() {
+                        let _ = h.join();
+                    }
+                    if let Some(info) = take_started(marker_line()) {
+                        started = Some(accept_started(info));
+                    }
+                    break;
+                }
+                Ok(None) => {}
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        let _ = std::fs::remove_file(&started_marker);
         if !wait {
             if let Some(mut info) = started {
                 // The Windows helper keeps serving the SDK pipe in the background;
-                // drain its output and reap it, but return now.
-                std::thread::spawn(move || {
-                    if let Some(lines) = lines {
-                        for line in lines.map_while(Result::ok) {
-                            println!("{}", line);
-                        }
+                // reap it when it finally exits, but return now.
+                std::thread::spawn(move || match child.wait() {
+                    Ok(status) if !status.success() => {
+                        log::warn!("Wine helper exited with {} after the launch", status)
                     }
-                    match child.wait() {
-                        Ok(status) if !status.success() => {
-                            log::warn!("Wine helper exited with {} after the launch", status)
-                        }
-                        Ok(_) => {}
-                        Err(e) => log::warn!("Could not reap the Wine helper: {}", e),
-                    }
+                    Ok(_) => {}
+                    Err(e) => log::warn!("Could not reap the Wine helper: {}", e),
                 });
                 info.session_expires_in = session.refreshed_expires_in;
                 return Ok(info);
             }
+            // No marker: the helper failed/exited before Client.exe started, or never
+            // reported. Do not let --no-wait block on a resident helper.
+            let mut info = LaunchInfo {
+                pid: 0,
+                executable: client_exe.display().to_string(),
+                argument_count: 0,
+                patch_available: false,
+                session_expires_in: session.refreshed_expires_in,
+            };
+            if exited_early {
+                let status = child.wait()?;
+                merge_back(session);
+                if !status.success() {
+                    return Err(anyhow!("Wine launch failed ({})", status));
+                }
+                return Err(anyhow!(
+                    "The Wine helper exited without reporting MABI_LAUNCH_STARTED. Update mabi-patcher.exe (the \
+                     helper must write the started marker) or check the helper's output for errors."
+                ));
+            } else {
+                log::warn!(
+                    "The Wine helper did not report a started client within {} s; returning while it keeps running",
+                    STARTED_MARKER_TIMEOUT_MS / 1000
+                );
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            return Ok(info);
+        }
+        // wait == true: the helper joined its watcher and exits when the game does.
+        if !exited_early && started.is_none() {
+            log::warn!(
+                "The Wine helper did not report a started client within {} s; waiting for it to finish",
+                STARTED_MARKER_TIMEOUT_MS / 1000
+            );
         }
         let status = child.wait()?;
         merge_back(session);
@@ -687,6 +804,1014 @@ mod wine {
             let out = to_wine_path(runner.to_str().unwrap(), Path::new("/tmp/mabi-session.json"));
             let _ = std::fs::remove_dir_all(&dir);
             assert_eq!(out, "C:\\Fake\\Path");
+        }
+
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        struct EnvRestore(Vec<(&'static str, Option<String>)>);
+        impl EnvRestore {
+            fn apply(vars: &[(&'static str, Option<&str>)]) -> Self {
+                let saved = vars.iter().map(|(k, _)| (*k, std::env::var(k).ok())).collect();
+                for (k, v) in vars {
+                    match v {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+                EnvRestore(saved)
+            }
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                for (k, v) in &self.0 {
+                    match v {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        fn write_exe(p: &Path, body: &str) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        fn write_overrides_prefix(prefix: &Path) {
+            std::fs::create_dir_all(prefix).unwrap();
+            std::fs::write(prefix.join("system.reg"), "WINE REGISTRY Version 2\n").unwrap();
+            std::fs::write(
+                prefix.join("user.reg"),
+                "[Software\\\\Wine\\\\DllOverrides]\n\"vcruntime140\"=\"native,builtin\"\n\"vcruntime140_1\"=\"native,builtin\"\n\"msvcp140\"=\"native,builtin\"\n\"concrt140\"=\"native,builtin\"\n\"dbghelp\"=\"native,builtin\"\n",
+            )
+            .unwrap();
+        }
+
+        // A fake Wine/Proton runner: records its args/env, then writes the started
+        // marker at the Windows path run_child passed in MABI_PATCHER_STARTED_FILE.
+        fn marker_writer(kind: &str) -> String {
+            format!(
+                "#!/bin/sh\n{{\n  echo \"kind={}\"\n  echo \"first=$1\"\n  echo \"second=$2\"\n  echo \"args=$*\"\n  echo \"wineprefix=$WINEPREFIX\"\n  echo \"steamcompat=$STEAM_COMPAT_DATA_PATH\"\n  echo \"steamclient=$STEAM_COMPAT_CLIENT_INSTALL_PATH\"\n  printf 'started=%s\\n' \"$MABI_PATCHER_STARTED_FILE\"\n}} >> \"$MABI_FAKE_LOG\"\nmarker=$(printf '%s' \"$MABI_PATCHER_STARTED_FILE\" | sed 's/^Z://' | tr '\\\\' '/')\nif [ -n \"$marker\" ]; then printf 'MABI_LAUNCH_STARTED pid=4242 patch=0 args=1\\n' > \"$marker\"; fi\nexit 0\n",
+                kind
+            )
+        }
+
+        #[test]
+        fn launch_uses_detected_wine_runner_prefix_and_reads_marker() {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = std::env::temp_dir().join(format!("mabi-wine-launch-{}-wine", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let prefix = root.join("prefix");
+            write_overrides_prefix(&prefix);
+            let runner = root.join("bin/fake-wine");
+            write_exe(&runner, &marker_writer("wine"));
+            let helper = root.join("helper/mabi-patcher.exe");
+            std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+            std::fs::write(&helper, b"MZ").unwrap();
+            let client = root.join("game/appdata/Client.exe");
+            std::fs::create_dir_all(client.parent().unwrap()).unwrap();
+            std::fs::write(&client, b"MZ").unwrap();
+            let log = root.join("runner.log");
+            let envfile = root.join("wine.env"); // deliberately absent
+            let _env = EnvRestore::apply(&[
+                ("MABI_OFFLINE_TEST", Some("1")),
+                ("MABI_WINE", Some(runner.to_str().unwrap())),
+                ("MABI_WINE_KIND", Some("wine")),
+                ("MABI_WINE_EXE", Some(helper.to_str().unwrap())),
+                ("MABI_WINE_ENV_FILE", Some(envfile.to_str().unwrap())),
+                ("WINEPREFIX", Some(prefix.to_str().unwrap())),
+                ("MABI_FAKE_LOG", Some(log.to_str().unwrap())),
+                ("MABI_PROTON_DIR", None),
+                ("STEAM_COMPAT_DATA_PATH", None),
+                ("STEAM_COMPAT_CLIENT_INSTALL_PATH", None),
+                ("MABI_GAME_PATH", None),
+                ("WINE", None),
+            ]);
+            let mut session = NexonSession::default();
+            let info = launch(&mut session, &client, false, &|_, _| {}).expect("wine launch");
+            assert_eq!(info.pid, 4242);
+            let text = std::fs::read_to_string(&log).expect("runner log");
+            assert!(text.contains("kind=wine"), "{}", text);
+            assert!(text.contains(&format!("wineprefix={}", std::fs::canonicalize(&prefix).unwrap().display())), "{}", text);
+            assert!(text.contains("launch --session-file"), "{}", text);
+            assert!(text.contains("--client"), "{}", text);
+            assert!(text.contains(&helper.display().to_string()), "{}", text);
+            assert!(text.contains("started=Z:\\"), "marker env is a Windows path: {}", text);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn launch_uses_detected_proton_script_with_run_and_compat_env() {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = std::env::temp_dir().join(format!("mabi-wine-launch-{}-proton", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let compat = root.join("compat");
+            write_overrides_prefix(&compat.join("pfx"));
+            let proton = root.join("GE-Proton-test/proton");
+            write_exe(&proton, &marker_writer("proton"));
+            let helper = root.join("helper/mabi-patcher.exe");
+            std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+            std::fs::write(&helper, b"MZ").unwrap();
+            let client = root.join("game/appdata/Client.exe");
+            std::fs::create_dir_all(client.parent().unwrap()).unwrap();
+            std::fs::write(&client, b"MZ").unwrap();
+            let steam = root.join("steam-root");
+            std::fs::create_dir_all(&steam).unwrap();
+            let log = root.join("runner.log");
+            let envfile = root.join("wine.env"); // deliberately absent
+            let _env = EnvRestore::apply(&[
+                ("MABI_OFFLINE_TEST", Some("1")),
+                ("MABI_WINE", Some(proton.to_str().unwrap())),
+                ("MABI_WINE_KIND", Some("proton")),
+                ("MABI_WINE_EXE", Some(helper.to_str().unwrap())),
+                ("MABI_WINE_ENV_FILE", Some(envfile.to_str().unwrap())),
+                ("STEAM_COMPAT_DATA_PATH", Some(compat.to_str().unwrap())),
+                ("STEAM_COMPAT_CLIENT_INSTALL_PATH", Some(steam.to_str().unwrap())),
+                ("MABI_FAKE_LOG", Some(log.to_str().unwrap())),
+                ("WINEPREFIX", None),
+                ("WINE", None),
+                ("MABI_PROTON_DIR", None),
+                ("MABI_GAME_PATH", None),
+            ]);
+            let mut session = NexonSession::default();
+            let info = launch(&mut session, &client, false, &|_, _| {}).expect("proton launch");
+            assert_eq!(info.pid, 4242);
+            let text = std::fs::read_to_string(&log).expect("runner log");
+            assert!(text.contains("kind=proton"), "{}", text);
+            assert!(text.contains("first=run"), "proton script must get 'run': {}", text);
+            assert!(text.contains("launch --session-file"), "{}", text);
+            assert!(text.contains(&format!("steamcompat={}", std::fs::canonicalize(&compat).unwrap().display())), "{}", text);
+            assert!(text.contains(&format!("steamclient={}", std::fs::canonicalize(&steam).unwrap().display())), "{}", text);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn launch_reports_missing_runner_before_spawning_anything() {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = std::env::temp_dir().join(format!("mabi-wine-launch-{}-missing", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let helper = root.join("mabi-patcher.exe");
+            std::fs::write(&helper, b"MZ").unwrap();
+            let client = root.join("game/appdata/Client.exe");
+            std::fs::create_dir_all(client.parent().unwrap()).unwrap();
+            std::fs::write(&client, b"MZ").unwrap();
+            let envfile = root.join("wine.env");
+            let _env = EnvRestore::apply(&[
+                ("MABI_OFFLINE_TEST", Some("1")),
+                ("MABI_WINE", Some("/nonexistent-mabi-dir/fake-wine")),
+                ("MABI_WINE_KIND", Some("wine")),
+                ("MABI_WINE_EXE", Some(helper.to_str().unwrap())),
+                ("MABI_WINE_ENV_FILE", Some(envfile.to_str().unwrap())),
+                ("WINEPREFIX", None),
+                ("WINE", None),
+                ("MABI_PROTON_DIR", None),
+                ("STEAM_COMPAT_DATA_PATH", None),
+                ("MABI_GAME_PATH", None),
+            ]);
+            let mut session = NexonSession::default();
+            let err = launch(&mut session, &client, false, &|_, _| {}).expect_err("missing runner must fail");
+            let msg = err.to_string();
+            assert!(msg.contains("No Wine or Proton runner"), "{}", msg);
+            assert!(msg.contains("/nonexistent-mabi-dir/fake-wine"), "{}", msg);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn launch_accepts_started_line_on_stdout_when_marker_file_is_missing() {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = std::env::temp_dir().join(format!("mabi-wine-launch-{}-stdout", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let prefix = root.join("prefix");
+            write_overrides_prefix(&prefix);
+            let runner = root.join("bin/old-wine");
+            write_exe(&runner, "#!/bin/sh\necho 'MABI_LAUNCH_STARTED pid=4242 patch=0 args=1'\nexit 0\n");
+            let helper = root.join("helper/mabi-patcher.exe");
+            std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+            std::fs::write(&helper, b"MZ").unwrap();
+            let client = root.join("game/appdata/Client.exe");
+            std::fs::create_dir_all(client.parent().unwrap()).unwrap();
+            std::fs::write(&client, b"MZ").unwrap();
+            let envfile = root.join("wine.env");
+            let _env = EnvRestore::apply(&[
+                ("MABI_OFFLINE_TEST", Some("1")),
+                ("MABI_WINE", Some(runner.to_str().unwrap())),
+                ("MABI_WINE_KIND", Some("wine")),
+                ("MABI_WINE_EXE", Some(helper.to_str().unwrap())),
+                ("MABI_WINE_ENV_FILE", Some(envfile.to_str().unwrap())),
+                ("WINEPREFIX", Some(prefix.to_str().unwrap())),
+                ("MABI_FAKE_LOG", None),
+                ("MABI_PROTON_DIR", None),
+                ("STEAM_COMPAT_DATA_PATH", None),
+                ("STEAM_COMPAT_CLIENT_INSTALL_PATH", None),
+                ("MABI_GAME_PATH", None),
+                ("WINE", None),
+            ]);
+            let mut session = NexonSession::default();
+            let info = launch(&mut session, &client, false, &|_, _| {}).expect("old-helper launch");
+            assert_eq!(info.pid, 4242, "started line must be parsed from stdout");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        fn hook_setup(
+            kind: crate::launcher::wine_env::RunnerKind,
+            runner: &str,
+            args: &[&str],
+        ) -> crate::launcher::wine_env::WineSetup {
+            crate::launcher::wine_env::WineSetup {
+                kind,
+                runner: runner.to_string(),
+                runner_args: args.iter().map(|s| s.to_string()).collect(),
+                runner_found: true,
+                prefix: PathBuf::from("/tmp/pfx"),
+                compat_data: None,
+                client_install_path: None,
+                manage_prefix: true,
+                helper: None,
+                game_path: None,
+                env_file: PathBuf::new(),
+                env_file_exists: false,
+                source: "test".to_string(),
+                missing: Vec::new(),
+                ready: true,
+            }
+        }
+
+        #[test]
+        fn hooks_rewrite_mabi_wine_forms_and_apostrophes() {
+            use crate::launcher::wine_env::RunnerKind;
+            let wine = hook_setup(RunnerKind::Wine, "/usr/bin/wine", &[]);
+            assert_eq!(
+                rewrite_hook_for_wine("nohup ${MABI_WINE:-wine} /g/Companion.exe --pid 7", &wine),
+                "nohup /usr/bin/wine /g/Companion.exe --pid 7"
+            );
+            assert_eq!(rewrite_hook_for_wine("$MABI_WINE /g/Companion.exe", &wine), "/usr/bin/wine /g/Companion.exe");
+            assert_eq!(rewrite_hook_for_wine("$WINE /g/Companion.exe", &wine), "/usr/bin/wine /g/Companion.exe");
+            assert_eq!(rewrite_hook_for_wine("wine /g/Companion.exe", &wine), "/usr/bin/wine /g/Companion.exe");
+            assert_eq!(rewrite_hook_for_wine("Companion.exe --pid 7", &wine), "/usr/bin/wine Companion.exe --pid 7");
+
+            let proton = hook_setup(RunnerKind::Proton, "/opt/GE-Proton11-17/proton", &["run"]);
+            assert_eq!(
+                rewrite_hook_for_wine("nohup ${MABI_WINE:-wine} /g/Companion.exe --pid 7", &proton),
+                "nohup /opt/GE-Proton11-17/proton run /g/Companion.exe --pid 7"
+            );
+            assert_eq!(
+                rewrite_hook_for_wine("$MABI_WINE /g/Companion.exe", &proton),
+                "/opt/GE-Proton11-17/proton run /g/Companion.exe"
+            );
+            assert_eq!(
+                rewrite_hook_for_wine("\"${MABI_WINE}\" /g/Companion.exe", &proton),
+                "/opt/GE-Proton11-17/proton run /g/Companion.exe"
+            );
+            assert_eq!(
+                rewrite_hook_for_wine("Companion.exe", &proton),
+                "/opt/GE-Proton11-17/proton run Companion.exe"
+            );
+
+            // Apostrophes in a runner/hook path are shell-escaped, not left dangling.
+            let odd = hook_setup(RunnerKind::Wine, "/home/o'brien/wine", &[]);
+            assert_eq!(
+                rewrite_hook_for_wine("$MABI_WINE /g/Companion.exe", &odd),
+                "'/home/o'\\''brien/wine' /g/Companion.exe"
+            );
+            assert_eq!(shell_quote("/home/o'brien/wine"), "'/home/o'\\''brien/wine'");
+        }
+    }
+}
+
+/// Read the launcher-integration settings declared by the game's runtime `.mod` files.
+/// `working_dir` may be the game's `appdata` folder itself or its install root (which
+/// contains `appdata`). Only names a mod declares are returned; the launcher hardcodes
+/// none of any companion's variable or file names.
+fn read_mod_integration(working_dir: &Path) -> crate::mod_file::IntegrationSettings {
+    let mut out = crate::mod_file::IntegrationSettings::default();
+    let appdata_mods = working_dir.join("appdata").join("mods");
+    let root_mods = working_dir.join("mods");
+    let mut dirs = Vec::new();
+    if working_dir.join("Client.exe").is_file() || !working_dir.join("appdata").is_dir() {
+        dirs.push(root_mods);
+        dirs.push(appdata_mods);
+    } else {
+        dirs.push(appdata_mods);
+        dirs.push(root_mods);
+    }
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("mod")).unwrap_or(false) {
+                continue;
+            }
+            let Ok(pkg) = crate::mod_file::ModPackage::load(&p) else { continue };
+            if let Some(int) = pkg.integration {
+                out.profile_env = out.profile_env.or(int.profile_env);
+                out.index_env = out.index_env.or(int.index_env);
+                out.pid_env = out.pid_env.or(int.pid_env);
+                out.ready_flag = out.ready_flag.or(int.ready_flag);
+                out.ctx_file = out.ctx_file.or(int.ctx_file);
+            }
+        }
+    }
+    out
+}
+
+/// Companion executables that the game's runtime mods install (`[install]
+/// working_dir_files`) or name as their hook program. Cleanup uses these names so it can
+/// stop a leftover companion without knowing any project name.
+fn companion_exe_basenames(game_dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |name: &str| {
+        let base = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
+        let lower = base.to_ascii_lowercase();
+        if !lower.ends_with(".exe") {
+            return;
+        }
+        if matches!(
+            lower.as_str(),
+            "client.exe" | "nexon_client.exe" | "mabi-patcher.exe" | "cmd.exe" | "powershell.exe" | "pwsh.exe" | "wine.exe" | "wine64.exe"
+        ) {
+            return;
+        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(base)) {
+            out.push(base.to_string());
+        }
+    };
+    let mut mod_dirs = vec![game_dir.join("mods")];
+    let nested = game_dir.join("appdata").join("mods");
+    if nested.is_dir() {
+        mod_dirs.push(nested);
+    }
+    for mod_dir in mod_dirs {
+        let Ok(rd) = std::fs::read_dir(&mod_dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("mod")).unwrap_or(false) {
+                continue;
+            }
+            let Ok(pkg) = crate::mod_file::ModPackage::load(&p) else { continue };
+            let Some(install) = pkg.install else { continue };
+            for f in &install.working_dir_files {
+                add(f);
+            }
+            if let Some(hooks) = install.hooks {
+                for cmd in [hooks.before_launch, hooks.after_launch, hooks.before_patch, hooks.after_patch].into_iter().flatten() {
+                    for tok in cmd.split_whitespace() {
+                        let t = tok.trim_matches(|c| c == '"' || c == '\'' || c == ',' || c == ';');
+                        if t.to_ascii_lowercase().ends_with(".exe") {
+                            add(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Literal prefix/suffix around the `{pid}` placeholder in a mod-declared temp file name.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn temp_pattern_parts(pattern: &str) -> (String, String) {
+    match pattern.split_once("{pid}") {
+        Some((pre, post)) => (pre.to_string(), post.to_string()),
+        None => (pattern.to_string(), String::new()),
+    }
+}
+
+/// Does a temp file name match a mod-declared `ready_flag` / `ctx_file` pattern?
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn temp_name_matches(name: &str, pattern: &str) -> bool {
+    let pattern = pattern.trim();
+    let (pre, post) = temp_pattern_parts(pattern);
+    if pre.is_empty() && post.is_empty() {
+        return !pattern.is_empty() && name == pattern;
+    }
+    name.len() >= pre.len() + post.len() && name.starts_with(&pre) && name.ends_with(&post)
+}
+
+/// `ready_flag` and `ctx_file` patterns declared by the game's runtime mods (none →
+/// nothing is swept).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn companion_temp_patterns(game_dir: &Path) -> Vec<String> {
+    let int = read_mod_integration(game_dir);
+    let mut out: Vec<String> = Vec::new();
+    for p in [int.ready_flag.as_deref(), int.ctx_file.as_deref()].into_iter().flatten() {
+        let p = p.trim();
+        if !p.is_empty() && !out.iter().any(|x| x == p) {
+            out.push(p.to_string());
+        }
+    }
+    out
+}
+
+/// Directories where a Wine companion writes its per-client temp files
+/// (the mod's ready_flag/ctx_file patterns): the native temp
+/// dir plus, off Windows, each Wine/Proton prefix's per-user Windows temp dirs for
+/// this game. On Windows this is just std::env::temp_dir().
+pub fn companion_temp_dirs(client_dir: Option<&Path>) -> Vec<PathBuf> {
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut dirs: Vec<PathBuf> = vec![std::env::temp_dir()];
+    #[cfg(not(windows))]
+    {
+        if let Some(cd) = client_dir {
+            let appdata = std::fs::canonicalize(cd).unwrap_or_else(|_| cd.to_path_buf());
+            for prefix in game_prefixes(&appdata) {
+                let users = prefix.join("drive_c").join("users");
+                let Ok(rd) = std::fs::read_dir(&users) else { continue };
+                for u in rd.flatten() {
+                    let base = u.path();
+                    for t in [base.join("AppData").join("Local").join("Temp"), base.join("Temp")] {
+                        if t.is_dir() && !dirs.contains(&t) {
+                            dirs.push(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = client_dir;
+    dirs
+}
+
+#[cfg(not(windows))]
+fn wine_norm_prefix(p: &str) -> PathBuf {
+    let raw = PathBuf::from(p.trim().trim_end_matches('/'));
+    std::fs::canonicalize(&raw).unwrap_or(raw)
+}
+
+#[cfg(not(windows))]
+fn wine_prefix_from_client(exe: &Path) -> Option<PathBuf> {
+    let can = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let mut prefix = PathBuf::new();
+    for comp in can.components() {
+        if comp.as_os_str() == "drive_c" {
+            if prefix.as_os_str().is_empty() {
+                return None;
+            }
+            return Some(std::fs::canonicalize(&prefix).unwrap_or(prefix));
+        }
+        prefix.push(comp.as_os_str());
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn wine_prefix_has_game(prefix: &Path, client_canon: &Path) -> bool {
+    match std::fs::canonicalize(prefix.join("drive_c").join("Nexon")) {
+        Ok(root) => client_canon.starts_with(&root),
+        Err(_) => false,
+    }
+}
+
+/// Prefixes whose drive_c/Nexon resolves to this game: env prefixes, the game
+/// install's own prefix, prefixes of running Wine processes, and the usual
+/// non-default prefix locations under $HOME.
+#[cfg(not(windows))]
+fn game_prefixes(appdata: &Path) -> Vec<PathBuf> {
+    let client_exe = appdata.join("Client.exe");
+    let client_canon = std::fs::canonicalize(&client_exe).unwrap_or_else(|_| client_exe.clone());
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut add = |p: PathBuf| {
+        if p.is_dir() && !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    if let Ok(v) = std::env::var("WINEPREFIX") {
+        if !v.trim().is_empty() {
+            add(wine_norm_prefix(&v));
+        }
+    }
+    if let Ok(v) = std::env::var("STEAM_COMPAT_DATA_PATH") {
+        if !v.trim().is_empty() {
+            add(wine_norm_prefix(&v).join("pfx"));
+        }
+    }
+    if let Some(p) = wine_prefix_from_client(&client_exe) {
+        add(p);
+    }
+    for p in crate::launcher::wine_env::configured_prefixes() {
+        add(p);
+    }
+    // Prefixes seen on running Wine processes (GUI launches may only have MABI_WINE).
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for e in entries.flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
+            let Ok(env) = std::fs::read(format!("/proc/{}/environ", pid)) else { continue };
+            for item in env.split(|b| *b == 0) {
+                let item = String::from_utf8_lossy(item);
+                let prefix = if let Some(v) = item.strip_prefix("WINEPREFIX=") {
+                    Some(wine_norm_prefix(v))
+                } else if let Some(v) = item.strip_prefix("STEAM_COMPAT_DATA_PATH=") {
+                    Some(wine_norm_prefix(v).join("pfx"))
+                } else {
+                    None
+                };
+                if let Some(p) = prefix {
+                    if wine_prefix_has_game(&p, &client_canon) {
+                        add(p);
+                    }
+                }
+            }
+        }
+    }
+    // Common prefix locations (non-default Proton/plain-Wine prefixes under $HOME).
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        let mut candidates = vec![home.join(".wine"), home.join(".proton-mabi-patcher").join("pfx")];
+        if let Ok(rd) = std::fs::read_dir(home.join(".local").join("share")) {
+            for e in rd.flatten() {
+                candidates.push(e.path().join("pfx"));
+            }
+        }
+        for c in candidates {
+            if wine_prefix_has_game(&c, &client_canon) {
+                add(c);
+            }
+        }
+    }
+    out
+}
+
+/// Clear stale companion processes left over from an earlier game session.
+///
+/// Only acts when no live Client.exe owns the game directory: a running client
+/// (including the first one of a multi-client session) means its companion processes
+/// are in use and must be left alone.
+///
+/// - On Linux this kills leftover Wine processes and Wine servers for the game's
+///   prefix (stale BlackCipher64.aes, nexon_client.exe, companion executables that
+///   installed mods declare, mabi-patcher.exe helpers, wineserver, Wine
+///   services/explorer). Restarting the wineserver is what clears a zombie
+///   BlackCipher64.aes entry from the old process table, so the next client spawns
+///   its own NGS instead of waiting on a dead one. It also sweeps abandoned
+///   session/started temp files and mod-declared companion temp files.
+/// - On Windows it terminates stale BlackCipher64.aes / nexon_client.exe / mod-declared
+///   companion survivors (those same lingering processes are seen on Windows after a
+///   client exits).
+///
+/// Call this before the pre-launch hook, so a freshly started monitor isn't killed.
+/// Returns the number of stale processes cleaned.
+pub fn cleanup_stale_wine_state(client_exe: &Path) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        linux_cleanup::cleanup(client_exe)
+    }
+    #[cfg(windows)]
+    {
+        windows_stale_cleanup(client_exe)
+    }
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    {
+        let _ = client_exe;
+        0
+    }
+}
+
+#[cfg(windows)]
+fn windows_stale_cleanup(client_exe: &Path) -> usize {
+    use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
+    use winapi::um::processthreadsapi::{OpenProcess, TerminateProcess};
+    use winapi::um::tlhelp32::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    use winapi::um::winnt::PROCESS_TERMINATE;
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE {
+        return 0;
+    }
+    let mut pe: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut procs: Vec<(u32, u32, String)> = Vec::new();
+    let mut ok = unsafe { Process32FirstW(snap, &mut pe) };
+    while ok != 0 {
+        let end = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+        let name = String::from_utf16_lossy(&pe.szExeFile[..end]);
+        procs.push((pe.th32ProcessID, pe.th32ParentProcessID, name));
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        ok = unsafe { Process32NextW(snap, &mut pe) };
+    }
+    unsafe { CloseHandle(snap) };
+
+    // A live Client owns its BC/companion/stub; never touch them (multiclient).
+    if procs.iter().any(|(_, _, n)| n.eq_ignore_ascii_case("Client.exe")) {
+        return 0;
+    }
+    let me = std::process::id();
+    let companions = client_exe.parent().map(companion_exe_basenames).unwrap_or_default();
+    let mut targets: Vec<String> = vec!["BlackCipher64.aes".into(), "BlackCipher.aes".into(), "nexon_client.exe".into()];
+    targets.extend(companions);
+    let mut killed = 0;
+    for (pid, _, name) in &procs {
+        if *pid == me || !targets.iter().any(|t| name.eq_ignore_ascii_case(t)) {
+            continue;
+        }
+        let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, *pid) };
+        if h.is_null() {
+            continue;
+        }
+        if unsafe { TerminateProcess(h, 1) } != 0 {
+            killed += 1;
+        }
+        unsafe { CloseHandle(h) };
+    }
+    killed
+}
+
+#[cfg(target_os = "linux")]
+mod linux_cleanup {
+    use std::collections::{HashMap, HashSet};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    struct Proc {
+        pid: i32,
+        ppid: i32,
+        zombie: bool,
+        cmd: Vec<String>,
+        prefix: Option<PathBuf>,
+        steam_data: Option<PathBuf>,
+    }
+
+    fn norm_path(p: &str) -> PathBuf {
+        let raw = PathBuf::from(p.trim().trim_end_matches('/'));
+        fs::canonicalize(&raw).unwrap_or(raw)
+    }
+
+    fn read_proc(pid: i32) -> Option<Proc> {
+        let base = format!("/proc/{}", pid);
+        let stat = fs::read_to_string(format!("{}/stat", base)).ok()?;
+        let close = stat.rfind(')')?;
+        let rest: Vec<&str> = stat[close + 2..].split_whitespace().collect();
+        let state = rest.first().copied().unwrap_or("");
+        let ppid: i32 = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let cmd: Vec<String> = fs::read(format!("{}/cmdline", base))
+            .ok()?
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).to_string())
+            .collect();
+        let mut prefix = None;
+        let mut steam_data = None;
+        if let Ok(env) = fs::read(format!("{}/environ", base)) {
+            for item in env.split(|b| *b == 0) {
+                let item = String::from_utf8_lossy(item);
+                if let Some(v) = item.strip_prefix("WINEPREFIX=") {
+                    if !v.trim().is_empty() {
+                        prefix = Some(norm_path(v));
+                    }
+                } else if let Some(v) = item.strip_prefix("STEAM_COMPAT_DATA_PATH=") {
+                    if !v.trim().is_empty() {
+                        steam_data = Some(norm_path(v));
+                    }
+                }
+            }
+        }
+        Some(Proc { pid, ppid, zombie: state == "Z" || state == "X", cmd, prefix, steam_data })
+    }
+
+    fn proc_prefixes(p: &Proc) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Some(prefix) = &p.prefix {
+            out.push(prefix.clone());
+        }
+        if let Some(data) = &p.steam_data {
+            out.push(data.join("pfx"));
+        }
+        out
+    }
+
+    /// Basename of a Linux or Windows command token, lower-cased.
+    fn exe_basename(s: &str) -> String {
+        let s = s.trim_matches('"');
+        let base = s.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(s);
+        base.to_ascii_lowercase()
+    }
+
+    /// Game/known companion executables that cleanup may terminate. Companion names are
+    /// the ones installed mods declare; a process merely mentioning the game folder
+    /// (editor, file manager, shell) is never a target.
+    fn is_game_basename(base: &str, companions: &[String]) -> bool {
+        matches!(
+            base,
+            "client.exe" | "nexon_client.exe" | "mabi-patcher.exe" | "blackcipher64.aes" | "blackcipher64"
+        ) || companions.iter().any(|c| c.eq_ignore_ascii_case(base))
+    }
+
+    /// Wine/Proton runtime processes. Other Windows programs in a shared prefix
+    /// (notepad.exe, ...) are not cleanup targets.
+    fn is_wine_runtime_basename(base: &str) -> bool {
+        base == "wine"
+            || base.starts_with("wine")
+            || base.contains("wineserver")
+            || base == "proton"
+            || matches!(
+                base,
+                "start.exe" | "services.exe" | "winedevice.exe" | "plugplay.exe" | "explorer.exe" | "conhost.exe" | "wineboot.exe" | "steam.exe"
+            )
+    }
+
+    fn is_game_cmd(cmd: &[String], appdata: &str) -> bool {
+        let joined = cmd.join(" ");
+        let lower = joined.to_ascii_lowercase();
+        let appdata_lower = appdata.to_ascii_lowercase();
+        if lower.contains(&appdata_lower) {
+            return true;
+        }
+        // Wine sees the same directory as Z:\\home\\...\\appdata (or C:\\Nexon\\...).
+        let appdata_win = appdata.replace('/', "\\").to_ascii_lowercase();
+        if lower.contains(&appdata_win) {
+            return true;
+        }
+        lower.contains("\\nexon\\library\\mabinogi\\appdata")
+    }
+
+    /// Does this Wine prefix's drive_c\\Nexon resolve to the game's own Nexon dir?
+    fn prefix_has_game(prefix: &Path, client_canon: &Path) -> bool {
+        let nexon = prefix.join("drive_c").join("Nexon");
+        match fs::canonicalize(&nexon) {
+            Ok(root) => client_canon.starts_with(&root),
+            Err(_) => false,
+        }
+    }
+
+    /// Does this cmdline look like a Wine process (as opposed to a Linux shell, the
+    /// Linux mabi-patcher GUI/CLI, editors, etc.)?
+    fn looks_like_wine(cmd: &[String], appdata: &str, companions: &[String]) -> bool {
+        let _ = appdata;
+        let Some(first) = cmd.first() else { return false };
+        let base = exe_basename(first);
+        if base == "mabi-patcher" {
+            // The Linux GUI/CLI binary; its Windows helper is mabi-patcher.exe.
+            return false;
+        }
+        // Require a game/companion/Wine executable. A non-Wine host process that
+        // merely mentions the game folder (editor, backup, file manager) must never
+        // be classified as Wine.
+        if is_game_basename(&base, companions)
+            || is_wine_runtime_basename(&base)
+            || base.ends_with(".aes")
+            || base.contains("blackcipher")
+        {
+            return true;
+        }
+        let joined = cmd.join(" ").to_ascii_lowercase();
+        joined.contains("wineserver") || joined.contains("/proton ")
+    }
+
+    /// Prefix directory from a client path like <prefix>/drive_c/Nexon/.../Client.exe.
+    fn prefix_from_client(exe: &Path) -> Option<PathBuf> {
+        let can = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+        let mut prefix = PathBuf::new();
+        for comp in can.components() {
+            if comp.as_os_str() == "drive_c" {
+                if prefix.as_os_str().is_empty() {
+                    return None;
+                }
+                return Some(fs::canonicalize(&prefix).unwrap_or(prefix));
+            }
+            prefix.push(comp.as_os_str());
+        }
+        None
+    }
+
+    /// No live Client: the mod-declared companion ready flags/context files are
+    /// leftovers from earlier sessions; remove them so the next launch starts clean.
+    /// Nothing is touched when no installed mod declares integration patterns.
+    fn sweep_companion_temp(appdata: &str) {
+        let patterns = super::companion_temp_patterns(Path::new(appdata));
+        if patterns.is_empty() {
+            return;
+        }
+        for dir in super::companion_temp_dirs(Some(Path::new(appdata))) {
+            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if patterns.iter().any(|p| super::temp_name_matches(&name, p)) {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+
+    fn sweep_stale_files() {
+        let dir = std::env::temp_dir();
+        let Ok(entries) = fs::read_dir(&dir) else { return };
+        let now = std::time::SystemTime::now();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let path = entry.path();
+            if let Some(rest) = name.strip_prefix("mabi-session-").and_then(|s| s.strip_suffix(".json")) {
+                let pid: Option<i32> = rest.split('-').next().and_then(|s| s.parse().ok());
+                let dead = pid.is_some_and(|p| p > 1 && !Path::new(&format!("/proc/{}", p)).exists());
+                if dead {
+                    let _ = fs::remove_file(&path);
+                }
+            } else if name.starts_with("mabi-started-") && name.ends_with(".txt") {
+                let old = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|d| d.as_secs() > 600);
+                if old {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    pub fn cleanup(client_exe: &Path) -> usize {
+        let me = std::process::id() as i32;
+        let mut procs: Vec<Proc> = Vec::new();
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                if let Some(pid) = entry.file_name().to_string_lossy().parse::<i32>().ok() {
+                    if let Some(p) = read_proc(pid) {
+                        procs.push(p);
+                    }
+                }
+            }
+        }
+        let ppid_of: HashMap<i32, i32> = procs.iter().map(|p| (p.pid, p.ppid)).collect();
+        let mut ancestors: HashSet<i32> = HashSet::new();
+        let mut cur = me;
+        while cur > 1 && ancestors.insert(cur) {
+            match ppid_of.get(&cur) {
+                Some(&pp) => cur = pp,
+                None => break,
+            }
+        }
+        let client_canon = fs::canonicalize(client_exe).unwrap_or_else(|_| client_exe.to_path_buf());
+        let appdata = match client_exe.parent() {
+            Some(d) => fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()),
+            None => return 0,
+        };
+        let appdata = appdata.display().to_string();
+        let companions = super::companion_exe_basenames(Path::new(&appdata));
+
+        // A live Client.exe for this game means its companions are in use (multiclient).
+        let live_client = procs.iter().any(|p| {
+            !p.zombie
+                && p.cmd
+                    .first()
+                    .is_some_and(|c| exe_basename(c) == "client.exe")
+                && is_game_cmd(&p.cmd, &appdata)
+        });
+        if live_client {
+            return 0;
+        }
+
+        // Another Linux mabi-patcher launch is in progress: don't pull the prefix
+        // out from under it (the GUI has no 'launch' argument; the CLI does).
+        let other_launcher = procs.iter().any(|p| {
+            !p.zombie
+                && p.pid != me
+                && !ancestors.contains(&p.pid)
+                && p.cmd.first().is_some_and(|c| exe_basename(c) == "mabi-patcher")
+                && p.cmd.iter().any(|a| a == "launch")
+        });
+        if other_launcher {
+            return 0;
+        }
+
+        // The game's Wine prefixes: current env, the game install's own prefix, and
+        // any prefix seen on stale game processes (GUI launches often have no
+        // WINEPREFIX in their env; Proton sets it for its children).
+        let mut prefixes: HashSet<PathBuf> = HashSet::new();
+        if let Ok(v) = std::env::var("WINEPREFIX") {
+            if !v.trim().is_empty() {
+                prefixes.insert(norm_path(&v));
+            }
+        }
+        if let Ok(v) = std::env::var("STEAM_COMPAT_DATA_PATH") {
+            if !v.trim().is_empty() {
+                prefixes.insert(norm_path(&v).join("pfx"));
+            }
+        }
+        if let Some(prefix) = prefix_from_client(client_exe) {
+            prefixes.insert(prefix);
+        }
+        for p in procs.iter().filter(|p| !p.zombie && is_game_cmd(&p.cmd, &appdata)) {
+            prefixes.extend(proc_prefixes(p));
+        }
+        // Also recognise the prefix by its drive_c\\Nexon symlink: a lone stale
+        // nexon_client.exe/wineserver may outlive every game-path-bearing process.
+        for p in procs.iter().filter(|p| !p.zombie) {
+            for prefix in proc_prefixes(p) {
+                if prefix_has_game(&prefix, &client_canon) {
+                    prefixes.insert(prefix);
+                }
+            }
+        }
+
+        sweep_companion_temp(&appdata);
+
+        let mut targets: Vec<i32> = Vec::new();
+        for p in &procs {
+            if p.zombie || p.pid == me || ancestors.contains(&p.pid) || p.cmd.is_empty() {
+                continue;
+            }
+            let first = p.cmd.first().map(|s| exe_basename(s)).unwrap_or_default();
+            if first == "mabi-patcher" {
+                continue;
+            }
+            // A process is "ours" only when it is a game/companion/Wine executable
+            // AND mentions this game's folder (never an editor or shell that happens
+            // to have a file from appdata open).
+            let known = is_game_basename(&first, &companions) || is_wine_runtime_basename(&first);
+            let ours = known && is_game_cmd(&p.cmd, &appdata);
+            let prefix_match = proc_prefixes(p).iter().any(|x| prefixes.contains(x));
+            if ours || (prefix_match && looks_like_wine(&p.cmd, &appdata, &companions)) {
+                targets.push(p.pid);
+            }
+        }
+        if targets.is_empty() {
+            sweep_stale_files();
+            return 0;
+        }
+        let cleaned = targets.len();
+        for &pid in &targets {
+            unsafe {
+                kill(pid, 15); // SIGTERM
+            }
+        }
+        // Give Wine processes/wineserver a moment to shut down, then force the rest.
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let any_alive = targets
+                .iter()
+                .any(|&pid| read_proc(pid).is_some_and(|p| !p.zombie));
+            if !any_alive {
+                break;
+            }
+        }
+        for &pid in &targets {
+            if read_proc(pid).is_some_and(|p| !p.zombie) {
+                unsafe {
+                    kill(pid, 9); // SIGKILL
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        sweep_stale_files();
+        cleaned
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn basenames_handle_windows_and_linux_paths() {
+            assert_eq!(exe_basename("Z:\\home\\shaggy\\.wine\\drive_c\\Nexon\\Library\\mabinogi\\appdata\\Client.exe"), "client.exe");
+            assert_eq!(exe_basename("C:\\windows\\system32\\wineserver"), "wineserver");
+            assert_eq!(exe_basename("/home/shaggy/.steam/compatibilitytools.d/GE-Proton11-17-x86_64/files/lib/wine/../../bin/wineserver"), "wineserver");
+            assert_eq!(exe_basename("python3"), "python3");
+        }
+
+        #[test]
+        fn game_cmd_matches_linux_and_windows_paths() {
+            let appdata = "/home/shaggy/.wine/drive_c/Nexon/Library/mabinogi/appdata";
+            let win = vec!["Z:\\home\\shaggy\\.wine\\drive_c\\Nexon\\Library\\mabinogi\\appdata\\Companion.exe".to_string(), "--worker".to_string()];
+            assert!(is_game_cmd(&win, appdata));
+            let linux = vec!["/home/shaggy/.wine/drive_c/Nexon/Library/mabinogi/appdata/Client.exe".to_string()];
+            assert!(is_game_cmd(&linux, appdata));
+            let other = vec!["/home/shaggy/mabi-pack2/target/release/mabi-patcher".to_string(), "launch".to_string()];
+            assert!(!is_game_cmd(&other, appdata));
+        }
+
+        #[test]
+        fn linux_launcher_is_not_a_wine_process() {
+            let appdata = "/home/shaggy/.wine/drive_c/Nexon/Library/mabinogi/appdata";
+            let companions: Vec<String> = vec!["Companion.exe".to_string()];
+            let gui = vec!["/home/shaggy/mabi-pack2/gui/src-tauri/target/release/mabi-patcher".to_string()];
+            assert!(!looks_like_wine(&gui, appdata, &companions));
+            let helper = vec!["Z:\\home\\shaggy\\mabi-pack2\\gui\\src-tauri\\target\\release\\mabi-patcher.exe".to_string(), "launch".to_string()];
+            assert!(looks_like_wine(&helper, appdata, &companions));
+            // A non-Wine host that merely mentions appdata is not a cleanup target.
+            let editor = vec!["/usr/bin/code".to_string(), format!("{}/readme.txt", appdata)];
+            assert!(!looks_like_wine(&editor, appdata, &companions));
+            // Unrelated Windows programs in a shared prefix are not game/Wine runtime.
+            let notepad = vec!["C:\\windows\\system32\\notepad.exe".to_string()];
+            assert!(!looks_like_wine(&notepad, appdata, &companions));
+            let game = vec!["C:\\Nexon\\Library\\mabinogi\\appdata\\Client.exe".to_string()];
+            assert!(looks_like_wine(&game, appdata, &companions));
+            // A companion is a cleanup target only when an installed mod declares it.
+            let companion = vec!["Z:\\home\\shaggy\\.wine\\drive_c\\Nexon\\Library\\mabinogi\\appdata\\Companion.exe".to_string(), "--worker".to_string()];
+            assert!(looks_like_wine(&companion, appdata, &companions));
+            assert!(!looks_like_wine(&companion, appdata, &[]));
+        }
+
+        #[test]
+        fn prefix_from_client_path() {
+            let p = Path::new("/nonexistent-mabi-test/drive_c/Nexon/Library/mabinogi/appdata/Client.exe");
+            assert_eq!(prefix_from_client(p), Some(PathBuf::from("/nonexistent-mabi-test")));
+            assert_eq!(prefix_from_client(Path::new("/tmp/Client.exe")), None);
         }
     }
 }
@@ -771,36 +1896,39 @@ pub fn launch_direct(client_dir: &Path, passport: &str, args: &[String], cmd_ove
         Some(i) => full[i] = p,
         None => full.push(p),
     }
-    let mut cmd = client_command(&exe);
+    #[cfg(windows)]
+    let mut cmd = std::process::Command::new(&exe);
+    #[cfg(not(windows))]
+    let mut cmd = {
+        // Direct/custom-server launch: use the same detected Wine/Proton setup as
+        // the official launch (env, wine.env, auto-detect).
+        let setup = crate::launcher::wine_env::detect(Some(&exe));
+        // A direct launch never uses the Windows helper, so only the runner is required.
+        if let Some(msg) = crate::launcher::wine_env::missing_runner_error(&setup) {
+            return Err(anyhow!("{}", msg));
+        }
+        if let Err(e) = crate::launcher::wine_env::ensure_prefix(&setup) {
+            return Err(anyhow!("Could not prepare the Wine/Proton prefix: {}", e));
+        }
+        let mut c = std::process::Command::new(&setup.runner);
+        c.args(&setup.runner_args);
+        c.arg(&exe);
+        crate::launcher::wine_env::apply_to_command(&setup, &mut c);
+        c
+    };
     cmd.current_dir(client_dir).args(&full);
     detach(&mut cmd);
     cmd.spawn().map_err(|e| anyhow!("Failed to spawn Client.exe: {}", e))?;
     Ok(full.len())
 }
 
-/// Wine runner used off Windows: `MABI_WINE` (e.g. `wine64`, a Proton `wine`
-/// binary or a wrapper script), else `WINE`, else `wine`. Set `WINEPREFIX` as usual.
+/// Client.exe path for a hook working dir (install root, appdata or game dir).
 #[cfg(not(windows))]
-fn wine_runner() -> String {
-    ["MABI_WINE", "WINE"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .find(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "wine".to_string())
-}
-
-/// Command that runs `exe` (Client.exe) directly: as-is on Windows, through
-/// the Wine runner (see `wine_runner`) elsewhere.
-fn client_command(exe: &Path) -> std::process::Command {
-    #[cfg(windows)]
-    {
-        std::process::Command::new(exe)
-    }
-    #[cfg(not(windows))]
-    {
-        let mut cmd = std::process::Command::new(wine_runner());
-        cmd.arg(exe);
-        cmd
+fn hook_client_hint(working_dir: &Path) -> PathBuf {
+    if working_dir.join("appdata").is_dir() {
+        working_dir.join("appdata").join("Client.exe")
+    } else {
+        working_dir.join("Client.exe")
     }
 }
 
@@ -835,14 +1963,170 @@ pub fn run_hook(cmd: &str, working_dir: &Path, profile: &str) -> Result<String> 
     run_hook_cmd(&cmd, working_dir)
 }
 
+/// Shell-quote a single path/word for `sh -c`.
+#[cfg(not(windows))]
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@%+=".contains(c)) {
+        s.to_string()
+    } else {
+        // Close the quote, emit an escaped apostrophe, then reopen it.
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// Make a hook command run through the same Wine/Proton runner/prefix as the game.
+/// A bare `wine` word, `$MABI_WINE` / `${MABI_WINE:-wine}` / `$WINE` (also quoted)
+/// is replaced with the resolved runner plus its extra args (`run` for a Proton
+/// script); a bare `.exe` program (e.g. `Companion.exe --pid %PID%`) is prefixed with
+/// the runner.
+#[cfg(not(windows))]
+fn rewrite_hook_for_wine(cmd: &str, setup: &crate::launcher::wine_env::WineSetup) -> String {
+    let runner = if setup.runner.is_empty() { "wine".to_string() } else { setup.runner.clone() };
+    let q = shell_quote(&runner);
+    let mut prefix = q.clone();
+    for a in &setup.runner_args {
+        prefix.push(' ');
+        prefix.push_str(&shell_quote(a));
+    }
+    let bytes = cmd.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut replaced_wine = false;
+    while i < cmd.len() {
+        let start = i;
+        while i < cmd.len() && !bytes[i].is_ascii_whitespace() { i += 1; }
+        let tok = &cmd[start..i];
+        let prev_sep = start == 0 || bytes[start - 1].is_ascii_whitespace() || bytes[start - 1] == b';' || bytes[start - 1] == b'&';
+        let next_sep = i == cmd.len() || bytes[i].is_ascii_whitespace() || bytes[i] == b';' || bytes[i] == b'&';
+        let unquoted = tok.trim_matches('"').trim_matches('\'');
+        let wine_word = matches!(
+            unquoted,
+            "wine" | "wine64" | "wine32"
+                | "$MABI_WINE"
+                | "${MABI_WINE}"
+                | "${MABI_WINE:-wine}"
+                | "$WINE"
+                | "${WINE}"
+                | "${WINE:-wine}"
+        );
+        if prev_sep && next_sep && wine_word {
+            out.push_str(&prefix);
+            replaced_wine = true;
+        } else {
+            out.push_str(tok);
+        }
+        if i < cmd.len() {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    let trimmed = out.trim_start().to_string();
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    if !replaced_wine
+        && first.to_ascii_lowercase().ends_with(".exe")
+        && !trimmed.contains("MABI_WINE")
+        && !trimmed.contains("$WINE")
+    {
+        let lead = &out[..out.len() - trimmed.len()];
+        return format!("{}{} {}", lead, prefix, trimmed);
+    }
+    out
+}
+
+/// A mod's `before_launch = "Companion.exe"` is relative to the game root, while
+/// companions may be installed in `appdata/`. Resolve a bare `.exe` first token to
+/// the real file so cmd (Windows) and the Wine runner (Linux) both find it.
+fn resolve_hook_program(cmd: &str, working_dir: &Path) -> String {
+    let trimmed = cmd.trim_start();
+    let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let first = &trimmed[..end];
+    if first.to_ascii_lowercase().ends_with(".exe")
+        && !first.contains('/')
+        && !first.contains(std::path::MAIN_SEPARATOR)
+    {
+        let candidates = [working_dir.join(first), working_dir.join("appdata").join(first)];
+        if let Some(found) = candidates.iter().find(|p| p.is_file()) {
+            let rest = &trimmed[end..];
+            let lead = &cmd[..cmd.len() - trimmed.len()];
+            let path = found.to_string_lossy();
+            #[cfg(windows)]
+            {
+                return format!("{}{}{}", lead, path, rest);
+            }
+            #[cfg(not(windows))]
+            {
+                return format!("{}{}{}", lead, shell_quote(&path), rest);
+            }
+        }
+    }
+    cmd.to_string()
+}
+
+/// Env names a hook may receive the launched Client.exe PID in: the mod-declared
+/// `[integration] pid_env` first, then the generic `MABI_PATCHER_CLIENT_PID` fallback.
+fn hook_pid_env_names(integration: &crate::mod_file::IntegrationSettings) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in [integration.pid_env.as_deref(), Some("MABI_PATCHER_CLIENT_PID")].into_iter().flatten() {
+        let n = name.trim();
+        if n.is_empty() || n.contains('=') || n.contains('\0') || n.chars().any(|c| c.is_whitespace()) {
+            continue;
+        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(n)) {
+            out.push(n.to_string());
+        }
+    }
+    out
+}
+
+/// Working directory for a hook process: when the command names a `.exe` installed in
+/// `<working_dir>/appdata`, run from appdata so relative mod/log/temp files resolve
+/// beside the game; otherwise run from the install folder.
+fn hook_working_dir(expanded: &str, working_dir: &Path) -> PathBuf {
+    let appdata = working_dir.join("appdata");
+    if !appdata.is_dir() {
+        return working_dir.to_path_buf();
+    }
+    let lower = expanded.to_ascii_lowercase();
+    let mentions_appdata_exe = std::fs::read_dir(&appdata).ok().is_some_and(|rd| {
+        rd.flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            name.ends_with(".exe") && e.path().is_file() && lower.contains(&name)
+        })
+    });
+    if mentions_appdata_exe {
+        appdata
+    } else {
+        working_dir.to_path_buf()
+    }
+}
+
 /// Start a hook command without waiting for it (event hooks).
-/// `%PROFILE%` is replaced with `profile`. Empty string = no-op.
-pub fn spawn_hook(cmd: &str, profile: &str, working_dir: &Path) {
+/// `%PROFILE%` -> profile, `%PID%` -> client PID (when given, or read from a mod-declared
+/// `[integration] pid_env` / `MABI_PATCHER_CLIENT_PID`).
+/// Empty string = no-op.
+pub fn spawn_hook_pid(cmd: &str, profile: &str, working_dir: &Path, pid: Option<u32>) {
     let cmd = cmd.trim();
     if cmd.is_empty() {
         return;
     }
-    let expanded = replace_ci(cmd, "%PROFILE%", profile);
+    // The mod's `[integration]` block names the env vars its companion understands;
+    // `MABI_PATCHER_CLIENT_PID` is the launcher-wide fallback.
+    let integration = read_mod_integration(working_dir);
+    let pid_env_names = hook_pid_env_names(&integration);
+    let pid = pid.or_else(|| {
+        pid_env_names.iter().find_map(|k| {
+            std::env::var(k).ok().and_then(|v| v.trim().parse::<u32>().ok())
+        })
+    });
+    let mut expanded = replace_ci(cmd, "%PROFILE%", profile);
+    if let Some(p) = pid {
+        expanded = replace_ci(&expanded, "%PID%", &p.to_string());
+    }
+    expanded = resolve_hook_program(&expanded, working_dir);
+    #[cfg(not(windows))]
+    let setup = crate::launcher::wine_env::detect(Some(&hook_client_hint(working_dir)));
+    #[cfg(not(windows))]
+    let expanded = rewrite_hook_for_wine(&expanded, &setup);
     #[cfg(windows)]
     let mut shell = {
         use std::os::windows::process::CommandExt;
@@ -854,15 +2138,36 @@ pub fn spawn_hook(cmd: &str, profile: &str, working_dir: &Path) {
     let mut shell = {
         let mut c = std::process::Command::new("sh");
         c.args(["-c", &expanded]);
+        // The hook must share the game's wineserver/prefix: export the resolved runner
+        // and prefix env so both bare `wine`/Companion.exe rewrites and `$MABI_WINE`
+        // commands agree.
+        crate::launcher::wine_env::apply_to_command(&setup, &mut c);
+        let runner = if setup.runner.is_empty() { "wine".to_string() } else { setup.runner.clone() };
+        c.env("MABI_WINE", &runner);
+        c.env("WINE", &runner);
         c
     };
-    if working_dir.is_dir() {
-        shell.current_dir(working_dir);
+    if let Some(p) = pid {
+        for name in &pid_env_names {
+            shell.env(name, p.to_string());
+        }
+    }
+    // A companion installed under `<working_dir>/appdata` expects its relative files
+    // (mods, logs, temp context) to resolve beside the game, so run the hook there.
+    let hook_dir = hook_working_dir(&expanded, working_dir);
+    if hook_dir.is_dir() {
+        shell.current_dir(&hook_dir);
     }
     match shell.spawn() {
         Ok(_) => log::info!("Hook started: {}", expanded),
         Err(e) => log::warn!("Hook '{}' failed to start: {}", expanded, e),
     }
+}
+
+/// Back-compat wrapper: no explicit PID (after_launch can still use a mod-declared
+/// `pid_env` / `MABI_PATCHER_CLIENT_PID`).
+pub fn spawn_hook(cmd: &str, profile: &str, working_dir: &Path) {
+    spawn_hook_pid(cmd, profile, working_dir, None)
 }
 
 fn replace_ci(text: &str, needle: &str, with: &str) -> String {
@@ -885,6 +2190,12 @@ pub fn run_hook_cmd(cmd: &str, working_dir: &Path) -> Result<String> {
     if cmd.trim().is_empty() {
         return Ok(String::new());
     }
+    #[cfg(not(windows))]
+    let cmd = resolve_hook_program(cmd, working_dir);
+    #[cfg(not(windows))]
+    let setup = crate::launcher::wine_env::detect(Some(&hook_client_hint(working_dir)));
+    #[cfg(not(windows))]
+    let cmd = rewrite_hook_for_wine(&cmd, &setup);
     #[cfg(windows)]
     let mut c = {
         let mut c = std::process::Command::new("cmd");
@@ -894,7 +2205,11 @@ pub fn run_hook_cmd(cmd: &str, working_dir: &Path) -> Result<String> {
     #[cfg(not(windows))]
     let mut c = {
         let mut c = std::process::Command::new("sh");
-        c.args(["-c", cmd]);
+        c.args(["-c", &cmd]);
+        crate::launcher::wine_env::apply_to_command(&setup, &mut c);
+        let runner = if setup.runner.is_empty() { "wine".to_string() } else { setup.runner.clone() };
+        c.env("MABI_WINE", &runner);
+        c.env("WINE", &runner);
         c
     };
     let dir = if working_dir.is_dir() { working_dir.to_path_buf() } else { PathBuf::from(".") };
@@ -1501,7 +2816,7 @@ mod win {
         // the shared SERVED_CLIENTS registry lets any instance serve whichever launched game
         // connects with that game's own ticket. The launch mutex only serializes the
         // "create pipe -> shim ready" window; it is not held for the game session.
-        let _launch_lock = LaunchLock::acquire()?;
+        let launch_lock = LaunchLock::acquire()?;
         // Logged up front: an old/locked/frozen pipe is the usual reason a launch
         // fails before Client.exe even starts, and the log line says which one.
         log::info!("SDK pipe before launch: {}", describe_pipe());
@@ -1616,7 +2931,8 @@ mod win {
         let handles = [shim_ready.raw(), game.raw()];
         let waited = std::time::Instant::now();
         let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), FALSE, SHIM_READY_TIMEOUT_MS) };
-        if r == WAIT_OBJECT_0 {
+        let took_ticket = r == WAIT_OBJECT_0;
+        if took_ticket {
             log::info!("nxl3p shim took the ticket after {} s", waited.elapsed().as_secs());
             std::thread::sleep(std::time::Duration::from_millis(SHIM_GRACE_MS));
         } else if r == WAIT_TIMEOUT {
@@ -1639,6 +2955,31 @@ mod win {
         //    While it runs, the SERVING_EVENT it published makes any other launch (this
         //    process or another mabi-patcher) refuse instead of sharing the pipe name.
         let (mut stub_child, stub_exit) = stub_guard.disarm();
+        if took_ticket {
+            // The game waits for the nexon_client.exe stub to go away before it
+            // initialises D3D/NGS. With the resident helper (Wine handoff) the old
+            // "--no-wait exit" no longer lets the stub exit implicitly, and a live
+            // stub keeps the Mabinogi window blank. The ticket has been taken, so
+            // signal the stub to exit now and reap it; keeping the helper, its pipe
+            // server and the ticket mapping resident is what the client needs.
+            unsafe { SetEvent(stub_exit.raw()) };
+            let stub_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < stub_deadline {
+                match stub_child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                    Err(_) => break,
+                }
+            }
+            log::info!("nexon_client.exe stub exit signalled after the ticket was taken");
+        }
+        // The launch mutex only serializes "create pipe -> shim ready": the pipe name is
+        // fixed, so launches must not overlap while a pipe instance is being created.
+        // Once the shim has the ticket (or timed out), a second client may launch while
+        // this one serves its session (PIPE_UNLIMITED_INSTANCES + the SERVED_CLIENTS
+        // registry match each game to its own ticket). Holding the lock through
+        // watcher.join() made a second client wait until the first game exited.
+        drop(launch_lock);
         let watcher = std::thread::spawn(move || {
             unsafe {
                 WaitForSingleObject(game.raw(), INFINITE);
@@ -2441,5 +3782,107 @@ mod tests {
         assert_eq!(c.build_args("abc"), vec!["/P:abc", "/L:en"]);
         let c = LaunchConfig { arguments: vec!["/L:en".into()], ..Default::default() };
         assert_eq!(c.build_args("abc"), vec!["/L:en", "/P:abc"]);
+    }
+
+    #[test]
+    fn mod_integration_names_come_from_mod_files() {
+        let root = std::env::temp_dir().join(format!("mabi_companion_mods_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("mods")).unwrap();
+        std::fs::write(
+            root.join("mods").join("companion.mod"),
+            r#"
+[meta]
+name = "Example Companion"
+version = "1.0.0"
+
+[install]
+working_dir_files = ["Companion.exe"]
+
+[install.hooks]
+before_launch = "Companion.exe --pid %PID%"
+
+[integration]
+profile_env = "COMPANION_PROFILE_NAME"
+index_env = "COMPANION_CLIENT_INDEX"
+pid_env = "COMPANION_CLIENT_PID"
+ready_flag = "companion_ready_{pid}.flag"
+ctx_file = "companion_ctx_{pid}.txt"
+"#,
+        )
+        .unwrap();
+
+        let int = read_mod_integration(&root);
+        assert_eq!(int.pid_env.as_deref(), Some("COMPANION_CLIENT_PID"));
+        assert_eq!(int.ready_flag.as_deref(), Some("companion_ready_{pid}.flag"));
+        assert_eq!(
+            hook_pid_env_names(&int),
+            vec!["COMPANION_CLIENT_PID".to_string(), "MABI_PATCHER_CLIENT_PID".to_string()]
+        );
+
+        let names = companion_exe_basenames(&root);
+        assert_eq!(names, vec!["Companion.exe".to_string()]);
+        let patterns = companion_temp_patterns(&root);
+        assert_eq!(patterns.len(), 2);
+        assert!(patterns.iter().any(|p| temp_name_matches("companion_ready_4242.flag", p)));
+        assert!(patterns.iter().any(|p| temp_name_matches("companion_ctx_4242.txt", p)));
+        assert!(!temp_name_matches("other_ready_42.flag", "companion_ready_{pid}.flag"));
+        assert!(!temp_name_matches("unrelated.txt", "companion_ctx_{pid}.txt"));
+
+        // The same helper also finds mods under <root>/appdata/mods (the GUI layout).
+        let gui_root = std::env::temp_dir().join(format!("mabi_companion_mods_gui_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&gui_root);
+        std::fs::create_dir_all(gui_root.join("appdata").join("mods")).unwrap();
+        std::fs::write(
+            gui_root.join("appdata").join("mods").join("companion.mod"),
+            "[meta]\nname = \"Example\"\nversion = \"1\"\n\n[integration]\npid_env = \"COMPANION_CLIENT_PID\"\n",
+        )
+        .unwrap();
+        assert_eq!(read_mod_integration(&gui_root).pid_env.as_deref(), Some("COMPANION_CLIENT_PID"));
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&gui_root);
+    }
+
+    #[test]
+    fn hook_pid_env_names_are_mod_declared_with_generic_fallback() {
+        let mut int = crate::mod_file::IntegrationSettings::default();
+        assert_eq!(hook_pid_env_names(&int), vec!["MABI_PATCHER_CLIENT_PID".to_string()]);
+        int.pid_env = Some("  ".to_string());
+        assert_eq!(hook_pid_env_names(&int), vec!["MABI_PATCHER_CLIENT_PID".to_string()]);
+        int.pid_env = Some("COMPANION_CLIENT_PID".to_string());
+        assert_eq!(
+            hook_pid_env_names(&int),
+            vec!["COMPANION_CLIENT_PID".to_string(), "MABI_PATCHER_CLIENT_PID".to_string()]
+        );
+        int.pid_env = Some("MABI_PATCHER_CLIENT_PID".to_string());
+        assert_eq!(hook_pid_env_names(&int), vec!["MABI_PATCHER_CLIENT_PID".to_string()]);
+        int.pid_env = Some("bad name".to_string());
+        assert_eq!(hook_pid_env_names(&int), vec!["MABI_PATCHER_CLIENT_PID".to_string()]);
+    }
+
+    #[test]
+    fn hook_working_dir_uses_appdata_for_companion_exe() {
+        let root = std::env::temp_dir().join(format!("mabi_hook_dir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let appdata = root.join("appdata");
+        std::fs::create_dir_all(&appdata).unwrap();
+        std::fs::write(appdata.join("Companion.exe"), b"MZ").unwrap();
+        std::fs::write(appdata.join("Client.exe"), b"MZ").unwrap();
+
+        // A companion (bare name, resolved path, or wrapped under Wine) runs from appdata.
+        assert_eq!(hook_working_dir("Companion.exe --pid 7", &root), appdata);
+        assert_eq!(hook_working_dir("'/tmp/x/appdata/Companion.exe' --pid 7", &root), appdata);
+        assert_eq!(hook_working_dir("wine /x/appdata/Companion.exe --pid 7", &root), appdata);
+        // A hook that does not involve an appdata executable runs from the install root.
+        assert_eq!(hook_working_dir("echo starting %PROFILE%", &root), root);
+        assert_eq!(hook_working_dir("wine start-overlay.exe", &root), root);
+        // When the working dir already is appdata there is no nested appdata/ to move to.
+        assert_eq!(hook_working_dir("Companion.exe", &appdata), appdata);
+
+        let resolved = resolve_hook_program("Companion.exe --pid 7", &root);
+        assert!(resolved.contains("appdata") && resolved.contains("Companion.exe"), "{}", resolved);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

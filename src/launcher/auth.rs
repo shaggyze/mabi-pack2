@@ -113,6 +113,10 @@ pub struct NexonSession {
     pub g_access_token: String,
     /// NxLSession cookie — long-lived; used to refresh AToken.
     pub session_token: String,
+    /// NxWebLSession cookie — browser/web sign-ins (Google/SSO) issue this instead of
+    /// NxLSession; APIs accept it as-is but the autologin refresh endpoint does not.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub web_session_token: String,
     pub hashed_user_id: String,
     #[serde(default)]
     pub nx_gun: String,
@@ -146,6 +150,7 @@ impl NexonSession {
         let mut parts = Vec::new();
         for (name, val) in [
             ("NxLSession", &self.session_token),
+            ("NxWebLSession", &self.web_session_token),
             ("AToken", &self.access_token),
             ("g_AToken", &self.g_access_token),
             ("NexonUserID", &self.hashed_user_id),
@@ -169,6 +174,7 @@ impl NexonSession {
     pub fn merge_from(&mut self, other: &NexonSession) {
         for (name, val) in [
             ("NxLSession", &other.session_token),
+            ("NxWebLSession", &other.web_session_token),
             ("AToken", &other.access_token),
             ("g_AToken", &other.g_access_token),
             ("NexonUserID", &other.hashed_user_id),
@@ -204,6 +210,7 @@ impl NexonSession {
         }
         match name {
             "NxLSession" => self.session_token = val,
+            "NxWebLSession" => self.web_session_token = val,
             "AToken" => self.access_token = val,
             "g_AToken" => self.g_access_token = val,
             "NexonUserID" => self.hashed_user_id = val,
@@ -670,10 +677,15 @@ pub fn session_from_browser_cookies(
     device_id: &str,
 ) -> Result<Option<NexonSession>> {
     let get = |n: &str| cookies.get(n).cloned().unwrap_or_default();
+    // Newer Nexon web sign-ins store the same MST_ session token under NxSession /
+    // NxWebLSession instead of NxLSession; accept any of the three names.
+    // Browser/web sign-ins (Google/SSO) now set NxWebLSession instead of NxLSession;
+    // send it under its own name (the API rejects NxSession / a renamed NxLSession).
     let nxl = get("NxLSession");
+    let web = get("NxWebLSession");
     let a_token = get("AToken");
     let g_token = get("g_AToken");
-    if !nxl.is_empty() && (!a_token.is_empty() || !g_token.is_empty()) {
+    if (!nxl.is_empty() || !web.is_empty()) && (!a_token.is_empty() || !g_token.is_empty()) {
         let mut s = NexonSession { tpa: true, device_id: device_id.to_string(), ..Default::default() };
         for (k, v) in cookies {
             s.set_cookie(k, v.clone());

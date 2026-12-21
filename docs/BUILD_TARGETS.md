@@ -32,3 +32,8 @@ and the GUI, not two builds of the same thing.
   them all up - there is no per-platform patch list to maintain.
 * `gui/dist` must be rebuilt (`npm run build`) before the Linux GUI, because the Linux Tauri build
   bundles `dist` at compile time via `tauri/custom-protocol`.
+* The Linux installer (`scripts/install.sh`) fetches the native GUI (`mabi-patcher-gui-linux-x86_64`,
+  or one of its fallback names) and the Windows helper (`mabi-patcher-win-x86_64.exe`, or
+  `mabi-patcher.exe`) from the site folder, so publish both `./build-linux.sh` and `./build-wine.sh`
+  outputs (plus `install.sh` and `favicon.png`). The Windows helper may also be the full Windows GUI
+  exe: it accepts the same `launch --session-file` / CLI arguments.

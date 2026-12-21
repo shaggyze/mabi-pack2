@@ -47,6 +47,13 @@ aes-gcm = "0.11.1"
 regex = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Browser tab pages are reparented into a GtkFixed overlay over the main webview
+# (Tauri's Linux child webview support adds them to the window's vertical box,
+# which puts them below the whole GUI).
+gtk = { version = "0.18", features = ["v3_24"] }
+webkit2gtk = { version = "2", features = ["v2_40"] }
+
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
 # Native drag-out of List-tab entries to Explorer (static, no DLL).

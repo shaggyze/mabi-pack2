@@ -155,6 +155,40 @@ fn show_webview2_missing_dialog() -> bool {
     }
 }
 
+/// True when this Windows binary runs under Wine/Proton (ntdll exports wine_get_version).
+/// WebView2 cannot be installed there, so the auto-install prompt would only fail.
+#[cfg(target_os = "windows")]
+fn running_under_wine() -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    let dll: Vec<u16> = OsStr::new("ntdll.dll").encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let h = winapi::um::libloaderapi::GetModuleHandleW(dll.as_ptr());
+        if h.is_null() {
+            return false;
+        }
+        !winapi::um::libloaderapi::GetProcAddress(h, b"wine_get_version\0".as_ptr() as *const i8).is_null()
+    }
+}
+
+/// Tell the user (once) that the Windows GUI cannot run under Wine/Proton without
+/// WebView2 and that we will not try to install it there.
+#[cfg(target_os = "windows")]
+fn show_wine_webview2_dialog() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn MessageBoxW(hwnd: *mut std::ffi::c_void, text: *const u16, caption: *const u16, utype: u32) -> i32;
+    }
+    fn wide(s: &str) -> Vec<u16> { OsStr::new(s).encode_wide().chain(Some(0)).collect() }
+    let caption = wide("mabi-pack2 \u{2014} WebView2 Required");
+    let text = wide(
+        "The Windows GUI needs Microsoft WebView2 Runtime, which cannot be installed under Wine/Proton.\n\n\
+         Run the native Linux build (mabi-patcher) for the GUI. The CLI and the game launch helper still work under Wine/Proton."
+    );
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0x30 /* MB_ICONWARNING */); }
+}
+
 /// The GUI's config.json, looked up like `get_config_path` in lib.rs: portable
 /// config.json next to the exe first, then the Tauri app config dir (the OS
 /// config dir + the bundle identifier from tauri.conf.json).
@@ -167,6 +201,49 @@ fn gui_config_path() -> Option<std::path::PathBuf> {
     }
     directories::BaseDirs::new()
         .map(|d| d.config_dir().join("com.shaggyze.mabi-patcher").join("config.json"))
+}
+
+/// PID file guarding the GUI against a second instance.
+fn gui_instance_lock_path() -> std::path::PathBuf {
+    #[cfg(windows)]
+    let base = env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(env::temp_dir);
+    #[cfg(not(windows))]
+    let base = env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+        .unwrap_or_else(env::temp_dir);
+    base.join("com.shaggyze.mabi-patcher").join("instance.lock")
+}
+
+fn gui_pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    { std::path::Path::new(&format!("/proc/{}", pid)).exists() }
+    #[cfg(windows)]
+    {
+        use winapi::um::handleapi::CloseHandle;
+        use winapi::um::processthreadsapi::OpenProcess;
+        use winapi::um::winnt::PROCESS_QUERY_LIMITED_INFORMATION;
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() { false } else { CloseHandle(h); true }
+        }
+    }
+}
+
+fn gui_instance_lock() -> Option<std::fs::File> {
+    use std::io::Write;
+    let path = gui_instance_lock_path();
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        if let Ok(pid) = existing.trim().parse::<u32>() {
+            if pid != std::process::id() && gui_pid_alive(pid) {
+                return None;
+            }
+        }
+    }
+    let mut f = std::fs::File::create(&path).ok()?;
+    let _ = write!(f, "{}", std::process::id());
+    Some(f)
 }
 
 fn main() -> Result<()> {
@@ -264,8 +341,26 @@ fn main() -> Result<()> {
         }
     }
 
+    // One GUI instance only: a second click on the launcher must not start another
+    // launcher window (which would auto-launch another game client). CLI/stub modes
+    // returned above, so they are never blocked by a running GUI.
+    let _instance_lock = match gui_instance_lock() {
+        Some(lock) => lock,
+        None => {
+            eprintln!("mabi-patcher is already running");
+            return Ok(());
+        }
+    };
+
     #[cfg(target_os = "windows")]
     if !is_webview2_installed() {
+        // Wine/Proton cannot install WebView2 (the bootstrapper fails there): explain
+        // instead of offering an install that can only fail.
+        if running_under_wine() {
+            log::warn!("[GUI] WebView2 is not installed and cannot be installed under Wine/Proton; use the native Linux GUI.");
+            show_wine_webview2_dialog();
+            return Ok(());
+        }
         let installed = show_webview2_missing_dialog();
         if !installed {
             return Ok(());

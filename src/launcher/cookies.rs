@@ -151,8 +151,28 @@ fn firefox_root() -> Option<PathBuf> {
 
 /// Firefox profile dir, from profiles.ini: an `[Install*] Default=` entry first,
 /// then a `[Profile*] Default=1`, then any profile holding `cookies.sqlite`.
+fn firefox_roots() -> Vec<PathBuf> {
+    if cfg!(windows) {
+        return std::env::var_os("APPDATA")
+            .map(|a| vec![PathBuf::from(a).join("Mozilla").join("Firefox")])
+            .unwrap_or_default();
+    }
+    let mut roots = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        roots.push(PathBuf::from(xdg).join("mozilla").join("firefox"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        roots.push(home.join(".config").join("mozilla").join("firefox"));
+        roots.push(home.join(".mozilla").join("firefox"));
+        roots.push(home.join("snap").join("firefox").join("common").join(".mozilla").join("firefox"));
+        roots.push(home.join(".var").join("app").join("org.mozilla.firefox").join(".mozilla").join("firefox"));
+    }
+    roots
+}
+
 pub fn find_firefox_profile() -> Option<PathBuf> {
-    find_firefox_profile_in(&firefox_root()?)
+    firefox_roots().into_iter().find_map(|root| find_firefox_profile_in(&root))
 }
 
 /// [`find_firefox_profile`] under an explicit Firefox root (holding profiles.ini).

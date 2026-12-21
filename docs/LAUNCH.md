@@ -180,42 +180,102 @@ must live inside the game's Wine prefix. So on non-Windows systems
 `launch` hands off to the Windows build running under Wine (`mod wine` in
 `launch.rs`):
 
-1. Find the Windows exe: `MABI_WINE_EXE`, else `mabi-patcher.exe` next to the
-   Linux binary. If missing, the error explains both options.
-2. Pick the Wine runner: `MABI_WINE`, else `WINE`, else `wine`.
-3. Write the session to a new private temp file
+**Install first.** `scripts/install.sh` sets up the native Linux GUI, the
+Windows helper `mabi-patcher.exe` beside it, a Wine/Proton runner (downloading a
+GE-Proton build if needed), a prefix with the Mabinogi DLL overrides, and a
+`wine.env` file the app reads automatically. After that, no environment
+variables are needed; just pick the game folder the installer prints and launch.
+See [README_LINUX_WINE.md](README_LINUX_WINE.md#installing-on-linux).
+
+The launch step resolves the hand-off pieces in this order (see
+`src/launcher/wine_env.rs`; inspect the result with `mabi-patcher wine-info`):
+
+1. **Windows helper:** `MABI_WINE_EXE`, else `mabi-patcher.exe` next to the
+   Linux binary, else the mabi-patcher install folder. If missing, the error
+   says where it looked and how to install it.
+2. **Runner and prefix:** process environment (`MABI_WINE` / `WINE`,
+   `MABI_WINE_KIND`, `WINEPREFIX`, `STEAM_COMPAT_DATA_PATH`,
+   `STEAM_COMPAT_CLIENT_INSTALL_PATH`), else the installer's
+   `~/.config/mabi-patcher/wine.env` (override `MABI_WINE_ENV_FILE`), else
+   auto-detection:
+   - the game already inside a Proton prefix (`.../pfx/drive_c/...`) and a
+     Proton install exists → that Proton;
+   - otherwise system `wine` / `wine64` and the prefix containing
+     `Client.exe` (or `~/.wine`);
+   - otherwise the best Proton install (GE-Proton/custom before stock Steam
+     Proton) with a dedicated compat dir
+     (`~/.local/share/mabi-patcher/proton-compat`).
+
+   When an explicit runner is set in the environment (`MABI_WINE`/`WINE`), the
+   runner-related keys from `wine.env` (`MABI_WINE_KIND`, `WINEPREFIX`,
+   `STEAM_COMPAT_DATA_PATH`, `STEAM_COMPAT_CLIENT_INSTALL_PATH`) are ignored,
+   so a stale file cannot change its kind or prefix; `MABI_WINE_EXE` and
+   `MABI_GAME_PATH` still fall back to `wine.env` when unset. A leftover
+   `WINE=1` that is not executable is ignored rather than treated as a runner.
+   A game living in a Proton `*/pfx` is never given to system Wine with that
+   `pfx` as `WINEPREFIX`: if no Proton runner exists, Wine uses a normal prefix
+   and reaches the game through its `Z:` path.
+3. **Prefix prep:** if the selected prefix is not initialized yet, `launch`
+   runs `wineboot --init` (Wine) or `proton run cmd /c exit` (Proton) and
+   applies the DLL overrides Mabinogi needs
+   (`vcruntime140`, `vcruntime140_1`, `msvcp140`, `concrt140`, `dbghelp` =
+   `native,builtin`). An already-prepared prefix is left alone. Wrappers such as
+   `proton-wine` own their own prefix setup.
+4. Write the session to a new private temp file
    (`mabi-session-<pid>-<nanos>.json`, created exclusively with mode `0600`).
-4. Run:
+5. Run the helper:
 
    ```
-   <wine> mabi-patcher.exe launch --session-file <file> --client <Client.exe> [--no-wait]
+   <wine> mabi-patcher.exe launch --session-file <file> --client <Client.exe>
+   <proton> run mabi-patcher.exe launch --session-file <file> --client <Client.exe>
    ```
 
-   Both paths are converted with `winepath -w` (the `winepath` next to the
-   runner if there is one), falling back to `Z:\...`.
-5. The Windows side launches as above, writes the possibly refreshed session
-   back to the file, and prints one line once `Client.exe` has started:
+   `--no-wait` is never passed to the helper: it stays resident for the whole
+   session so its Nexon SDK pipe server keeps serving the game, and the Linux
+   side returns as soon as the started marker appears (or waits for the game
+   with `--wait`). If the helper exits 0 without ever reporting a started
+   client (for example an older helper under Proton where stdout is swallowed),
+   the launch is reported as an error instead of a success with pid 0. Both paths are converted with `winepath -w` when the
+   runner has a sibling `winepath`; otherwise the plain `Z:\...` mapping is
+   used so a different Wine build is never started against the prefix.
+6. The Windows side launches as above, writes the possibly refreshed session
+   back to the file, and writes one line once `Client.exe` has started:
 
    ```
    MABI_LAUNCH_STARTED pid=<n> patch=<0|1> args=<n>
    ```
 
-6. The Linux side reads the child's output, forwarding every other line. On
-   the marker it merges the session back, fires `on_started` (the
-   `after-launch` hook) and, with `--no-wait`, stops reading (a background
-   thread keeps draining output).
-7. When the child exits, the session is merged back once more and the temp
+   The Linux side reads the marker file named by `MABI_PATCHER_STARTED_FILE`
+   (its stdout is not reliable under Proton, so the file is preferred); the
+   printed `MABI_LAUNCH_STARTED` line is also accepted as a fallback, so older
+   helpers that do not know the env var still work. On the marker it merges the
+   session back, fires `on_started` (the `after-launch` hook) and keeps the
+   helper alive in the background.
+7. When the helper/game exits, the session is merged back once more and the temp
    file is deleted. A non-zero exit becomes `Wine launch failed (...)`. The CLI
    then saves the session to the profile.
 
-Set `WINEPREFIX` to the game's prefix before running. Build the Linux binary
-with `./build-linux.sh` (see [DEVELOPMENT.md](DEVELOPMENT.md)).
+Hooks (`before-launch`, `after-launch`, patch hooks) run through the same
+runner and prefix: a bare `wine` word, `$MABI_WINE` / `${MABI_WINE:-wine}` /
+`$WINE`, or a bare `.exe` first token is rewritten to the resolved runner
+(including `run` for a Proton `proton` script), and `MABI_WINE`, `WINEPREFIX` /
+`STEAM_COMPAT_DATA_PATH` are exported to the hook shell.
 
 ```sh
-export WINEPREFIX="$HOME/Games/mabinogi"
-export MABI_WINE=wine64            # optional
+mabi-patcher wine-info                          # what will launch use?
+mabi-patcher wine-info --json -c ~/.wine/drive_c/Nexon/Library/mabinogi/appdata
+mabi-patcher launch -c "$HOME/.wine/drive_c/Nexon/Library/mabinogi" --no-wait
+```
+
+Explicit overrides still work (and win over `wine.env` and auto-detection):
+
+```sh
+export MABI_WINE="$HOME/.local/bin/proton-wine"   # wrapper or wine binary / proton script
+export WINEPREFIX="$HOME/.wine"                   # Wine only; Proton uses STEAM_COMPAT_DATA_PATH
 mabi-patcher launch -c "$WINEPREFIX/drive_c/Nexon/Library/mabinogi" --no-wait
 ```
+
+Build the Linux binary with `./build-linux.sh` (see [DEVELOPMENT.md](DEVELOPMENT.md)).
 
 ---
 
@@ -237,20 +297,47 @@ path with spaces stays one argument. An argument that is exactly `{args}`
 becomes the separate launch arguments. Example:
 `"C:\Program Files\Tool\run.exe" "{exe}" {args}`.
 
-The GUI's pre- and post-launch hook commands run synchronously (it waits for
-them), unlike the CLI hooks. The GUI expects `Client.exe` directly inside
-the chosen folder.
+The GUI starts its `before_launch` / `after_launch` hooks in the background
+(like the CLI hooks, it does not wait for them, so a resident companion monitor
+starts while `Client.exe` launches; start failures are logged rather than
+aborting the launch). Its before/after-patch hooks run to completion. The GUI
+expects `Client.exe` directly inside the chosen folder.
 
 ---
 
 ## Hooks
 
-CLI hooks are set with `mabi-patcher config hook` (see
-[CLI.md](CLI.md#config)). `before-launch` runs before the login chain;
-`after-launch` runs as soon as `Client.exe` has started. Both run in the
-install folder, do not block, and expand `%PROFILE%`.
+Hooks are set with `mabi-patcher config hook` (see [CLI.md](CLI.md#config)).
+`before-launch` runs before the login chain; `after-launch` runs as soon as
+`Client.exe` has started. Launch hooks in both the CLI and the GUI (and the CLI
+patch hooks) are started in the background: they do not block, and expand
+`%PROFILE%`. `after-launch` also expands `%PID%`; the PID comes from the explicit
+launch result, else the env var a mod declares as `[integration] pid_env` (set
+for the hook), else the generic `MABI_PATCHER_CLIENT_PID` fallback. Hooks run in
+the install folder, or in `appdata/` when the hook program is an executable
+installed there. A hook that cannot start is logged.
 
-Hooks that run to completion (`run_hook`, used by the GUI) go through
-`cmd /C`. When the hook's program needs administrator rights (exit code 740,
-or cmd's "requires elevation" message), the hook runs again through
-ShellExecuteEx with the `runas` verb, which shows the UAC prompt.
+A mod's `[integration]` block can also declare `launch_all_env`. The GUI sets
+that variable to `1` for each launch made by **Launch All** and removes it for a
+single launch (the variable is cleared again when the launch returns). Mods can
+use it to switch on multi-client window tiling only during Launch All.
+
+Before the pre-launch hook, stale state is cleaned when no live `Client.exe` owns
+the game folder: leftover Wine processes/`wineserver` on Linux and stale
+`BlackCipher64.aes`, `nexon_client.exe` and companion executables on both
+platforms. Companion executable names and `ready_flag`/`ctx_file` temp patterns
+come from the installed mods' `[install]`/`[integration]` blocks, so nothing is
+hardcoded and an install without such a mod is left alone; a live client
+(multiclient) skips cleanup. See
+[README_LINUX_WINE.md](README_LINUX_WINE.md#3-community-mods-and-companion-hooks).
+
+Hooks that run to completion (`run_hook`, used by the GUI before/after-patch
+hooks) go through `cmd /C`. When the hook's program needs administrator rights
+(exit code 740, or cmd's "requires elevation" message), the hook runs again
+through ShellExecuteEx with the `runas` verb, which shows the UAC prompt.
+
+On Linux the hook shell gets the resolved Wine/Proton runner and prefix
+(`MABI_WINE`, `WINE`, `WINEPREFIX` or `STEAM_COMPAT_*`). A bare `wine` word,
+`$MABI_WINE` / `${MABI_WINE:-wine}` / `$WINE`, or a bare `.exe` first token is
+rewritten to the runner (including `run` for a Proton `proton` script); a bare
+`.exe` program is also resolved against the install folder and its `appdata/`.

@@ -308,6 +308,146 @@ fn tabs_json(app: &AppHandle) -> serde_json::Value {
 
 fn emit_tabs(app: &AppHandle) { let _ = app.emit("browser-tabs", tabs_json(app)); }
 
+// Position the Browser tab page over the main window's page area. On Windows/macOS
+// the page is a real Tauri child webview positioned with set_bounds. On Linux Tauri
+// adds child webviews to the window's default vertical GtkBox, which renders them
+// BELOW the main webview (the whole GUI). So the page is moved out of that box into
+// a page-sized GtkFixed overlay above the main webview; see linux_attach_and_place.
+fn place_browser(wv: &tauri::Webview, x: f64, y: f64, width: f64, height: f64) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = wv.with_webview(move |pw| {
+            linux_attach_and_place(pw.inner(), x, y, width, height);
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (pos, size) = physical(x, y, width, height);
+        let _ = wv.set_bounds(tauri::Rect { position: pos.into(), size: size.into() });
+    }
+}
+
+/// Move a Browser tab's WebKitGTK page out of the main window's vertical box into an
+/// overlay GtkFixed and place it at (x, y, width, height) physical pixels. The first
+/// call wraps the window's existing vbox in a GtkOverlay + GtkFixed; later tabs are
+/// moved into the same fixed. Must run on the GTK main thread (with_webview does).
+#[cfg(target_os = "linux")]
+fn linux_attach_and_place(page: webkit2gtk::WebView, x: f64, y: f64, width: f64, height: f64) {
+    use gtk::prelude::*;
+    let scale = page.scale_factor().max(1) as f64;
+    let lx = (x / scale).round() as i32;
+    let ly = (y / scale).round() as i32;
+    let lw = ((width / scale).round() as i32).max(1);
+    let lh = ((height / scale).round() as i32).max(1);
+    let Some(parent) = page.parent() else { return };
+    let fixed = if let Ok(fixed) = parent.clone().downcast::<gtk::Fixed>() {
+        fixed
+    } else {
+        match linux_browser_overlay(&parent) {
+            Some(fixed) => fixed,
+            None => return,
+        }
+    };
+    let in_fixed = page.parent().map(|p| p.is::<gtk::Fixed>()).unwrap_or(false);
+    // The fixed itself sits at (lx, ly) over the page rect, so the page is at its origin.
+    if in_fixed {
+        fixed.move_(&page, 0, 0);
+    } else {
+        if let Ok(container) = parent.clone().downcast::<gtk::Container>() {
+            container.remove(&page);
+        }
+        fixed.put(&page, 0, 0);
+    }
+    fixed.set_margin_start(lx);
+    fixed.set_margin_top(ly);
+    fixed.set_size_request(lw, lh);
+    page.set_size_request(lw, lh);
+    page.set_hexpand(false);
+    page.set_vexpand(false);
+}
+
+/// Find the overlay fixed that holds a Browser tab page (its parent, or via the
+/// toplevel once it has been moved out of the vertical box).
+#[cfg(target_os = "linux")]
+fn linux_page_fixed(page: &webkit2gtk::WebView) -> Option<gtk::Fixed> {
+    use gtk::prelude::*;
+    if let Some(parent) = page.parent() {
+        if let Ok(fixed) = parent.downcast::<gtk::Fixed>() {
+            return Some(fixed);
+        }
+    }
+    page.toplevel().and_then(|t| linux_find_fixed(&t))
+}
+
+/// Show the Browser page (and the overlay fixed that carries it) and focus it.
+fn show_browser(wv: &tauri::Webview) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = wv.with_webview(|pw| {
+            use gtk::prelude::*;
+            if let Some(fixed) = linux_page_fixed(&pw.inner()) {
+                fixed.show();
+            }
+        });
+    }
+    let _ = wv.show();
+    let _ = wv.set_focus();
+}
+
+/// Find the Browser overlay fixed under widget, or wrap the main window's existing
+/// child (the vertical box that holds the main webview) in a GtkOverlay with one.
+#[cfg(target_os = "linux")]
+fn linux_browser_overlay(child: &gtk::Widget) -> Option<gtk::Fixed> {
+    use gtk::prelude::*;
+    let toplevel = child.toplevel()?;
+    if let Some(fixed) = linux_find_fixed(&toplevel) {
+        return Some(fixed);
+    }
+    let window = toplevel.downcast::<gtk::Window>().ok()?;
+    let main_child = window.children().into_iter().next()?;
+    if main_child.is::<gtk::Overlay>() {
+        return None; // already wrapped, but the fixed is missing
+    }
+    let overlay = gtk::Overlay::new();
+    overlay.set_widget_name("mp-browser-overlay");
+    window.remove(&main_child);
+    overlay.add(&main_child);
+    let fixed = gtk::Fixed::new();
+    fixed.set_widget_name("mp-browser-fixed");
+    // Only cover the page rectangle, never the whole window: an overlay child that
+    // spans the window would swallow clicks meant for the main page (sidebar, toolbar,
+    // logs). It is positioned/sized from the page rect in linux_attach_and_place.
+    fixed.set_halign(gtk::Align::Start);
+    fixed.set_valign(gtk::Align::Start);
+    fixed.set_hexpand(false);
+    fixed.set_vexpand(false);
+    fixed.set_size_request(1, 1);
+    fixed.hide();
+    overlay.add_overlay(&fixed);
+    window.add(&overlay);
+    overlay.show_all();
+    log::info!("[Browser] Installed GtkOverlay/GtkFixed for Browser tab pages");
+    Some(fixed)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_find_fixed(widget: &gtk::Widget) -> Option<gtk::Fixed> {
+    use gtk::prelude::*;
+    if widget.widget_name() == "mp-browser-fixed" {
+        if let Ok(fixed) = widget.clone().downcast::<gtk::Fixed>() {
+            return Some(fixed);
+        }
+    }
+    if let Ok(container) = widget.clone().downcast::<gtk::Container>() {
+        for c in container.children() {
+            if let Some(f) = linux_find_fixed(&c) {
+                return Some(f);
+            }
+        }
+    }
+    None
+}
+
 /// Show `label`, hide the other tabs (all of them while the Browser tab is hidden).
 fn show_only(app: &AppHandle, label: &str) {
     let (labels, rect, visible) = {
@@ -319,11 +459,9 @@ fn show_only(app: &AppHandle, label: &str) {
         let Some(wv) = app.get_webview(&l) else { continue };
         if l == label && visible {
             if let Some((x, y, w, h)) = rect {
-                let (pos, size) = physical(x, y, w, h);
-                let _ = wv.set_bounds(tauri::Rect { position: pos.into(), size: size.into() });
+                place_browser(&wv, x, y, w, h);
             }
-            let _ = wv.show();
-            let _ = wv.set_focus();
+            show_browser(&wv);
         } else {
             let _ = wv.hide();
         }
@@ -348,6 +486,9 @@ pub fn open_tab(app: &AppHandle, url: tauri::Url, activate: bool) -> Result<Stri
     let app_title = app.clone();
     let app_load = app.clone();
     let builder = WebviewBuilder::new(&label, WebviewUrl::External(url.clone()))
+        // Blank New Tab pages otherwise flash white inside the dark UI; the live theme
+        // background is pushed onto every open tab by browser_set_theme.
+        .background_color(tauri::webview::Color(1, 42, 61, 255))
         .initialization_script(browser_start_script())
         .initialization_script(crate::userscripts::bootstrap_script())
         // "Open in new tab/window", target=_blank links and window.open → a new tab.
@@ -384,6 +525,16 @@ pub fn open_tab(app: &AppHandle, url: tauri::Url, activate: bool) -> Result<Stri
             emit_tabs(&app_load);
         });
     let wv = window.add_child(builder, pos, size).map_err(|e| e.to_string())?;
+    // On Linux the new page was just appended to the window's vertical box (below the
+    // whole GUI). Move it into the overlay right away; show_only positions it properly
+    // when it is the active tab.
+    place_browser(
+        &wv,
+        rect.map(|r| r.0).unwrap_or(0.0),
+        rect.map(|r| r.1).unwrap_or(0.0),
+        rect.map(|r| r.2).unwrap_or(1.0),
+        rect.map(|r| r.3).unwrap_or(1.0),
+    );
     {
         let mut t = TABS.lock().unwrap();
         // A new tab opens to the right of the active one.
@@ -425,8 +576,8 @@ pub async fn browser_show(app: AppHandle, url: Option<String>, x: f64, y: f64, w
 pub fn browser_set_bounds(app: AppHandle, x: f64, y: f64, width: f64, height: f64) -> Result<(), String> {
     TABS.lock().unwrap().rect = Some((x, y, width, height));
     let Some(wv) = browser(&app) else { return Ok(()) };
-    let (pos, size) = physical(x, y, width, height);
-    wv.set_bounds(tauri::Rect { position: pos.into(), size: size.into() }).map_err(|e| e.to_string())
+    place_browser(&wv, x, y, width, height);
+    Ok(())
 }
 
 /// Hide every Browser tab page (another app tab is shown, or a panel covers the
@@ -438,7 +589,20 @@ pub fn browser_hide(app: AppHandle) -> Result<(), String> {
         t.visible = false;
         t.list.iter().map(|x| x.label.clone()).collect()
     };
+    #[cfg(target_os = "linux")]
+    let first = labels.first().cloned();
     for l in labels { if let Some(wv) = app.get_webview(&l) { let _ = wv.hide(); } }
+    #[cfg(target_os = "linux")]
+    if let Some(l) = first {
+        if let Some(wv) = app.get_webview(&l) {
+            let _ = wv.with_webview(|pw| {
+                use gtk::prelude::*;
+                if let Some(fixed) = linux_page_fixed(&pw.inner()) {
+                    fixed.hide();
+                }
+            });
+        }
+    }
     Ok(())
 }
 
@@ -446,8 +610,31 @@ pub fn browser_hide(app: AppHandle) -> Result<(), String> {
 pub fn browser_navigate(app: AppHandle, url: String) -> Result<String, String> {
     let wv = browser(&app).ok_or("the Browser tab is not open")?;
     let u = parse_url(&url)?;
+    // Keep one home tab: if another tab already shows the site home, switch to it
+    // instead of loading a second copy of the home page.
+    if u.as_str().trim_end_matches('/') == SITE_HOME.trim_end_matches('/') {
+        if let Some(other) = site_home_tab(&app, Some(wv.label())) {
+            show_only(&app, &other);
+            emit_tabs(&app);
+            log::info!("[Browser] Home: switched to the existing site home tab");
+            return Ok(SITE_HOME.to_string());
+        }
+    }
     wv.navigate(u.clone()).map_err(|e| e.to_string())?;
     Ok(u.to_string())
+}
+
+/// Label of an open tab showing the site home (except the given label), if any.
+fn site_home_tab(app: &AppHandle, except: Option<&str>) -> Option<String> {
+    let home = SITE_HOME.trim_end_matches('/');
+    let labels: Vec<String> = TABS.lock().unwrap().list.iter().map(|t| t.label.clone()).collect();
+    labels.into_iter().find(|l| {
+        Some(l.as_str()) != except
+            && app.get_webview(l)
+                .and_then(|w| w.url().ok())
+                .map(|u| u.as_str().trim_end_matches('/') == home)
+                .unwrap_or(false)
+    })
 }
 
 /// `back` | `forward` | `reload` | `stop`.
@@ -464,15 +651,6 @@ pub fn browser_action(app: AppHandle, action: String) -> Result<(), String> {
     wv.eval(js).map_err(|e| e.to_string())
 }
 
-/// Run `js` in the active Browser tab. Used by the in-app Nexon login to prefill the
-/// account's email in Nexon's own form (never to bypass anything: it only sets an
-/// empty email field and dispatches the input/change events the page listens for).
-#[tauri::command]
-pub fn browser_eval(app: AppHandle, js: String) -> Result<(), String> {
-    let wv = browser(&app).ok_or("the Browser tab is not open")?;
-    wv.eval(&js).map_err(|e| e.to_string())
-}
-
 /// Current address and title of the active tab (the address bar polls this:
 /// single-page sites change the address with history.pushState, which raises no load event).
 #[tauri::command]
@@ -487,10 +665,17 @@ pub fn browser_state(app: AppHandle) -> Option<serde_json::Value> {
 #[tauri::command]
 pub fn browser_tabs(app: AppHandle) -> serde_json::Value { tabs_json(&app) }
 
-/// New tab at `url` (default: the website), switched to.
+/// New tab at url (default: a blank New Tab page), switched to. A blank tab shows an
+/// empty address bar and is labelled "New tab" in the strip. The site home is what the
+/// Browser tab opens on first visit (and when the last tab is closed); navigating any
+/// tab to the home reuses an already-open home tab instead of opening a second one.
 #[tauri::command]
 pub async fn browser_new_tab(app: AppHandle, url: Option<String>) -> Result<String, String> {
-    open_tab(&app, parse_url(url.as_deref().unwrap_or(SITE_HOME))?, true)
+    let parsed = match url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => parse_url(u)?,
+        None => "about:blank".parse::<tauri::Url>().map_err(|e| format!("invalid new tab page: {}", e))?,
+    };
+    open_tab(&app, parsed, true)
 }
 
 #[tauri::command]
@@ -524,32 +709,6 @@ pub async fn browser_close_tab(app: AppHandle, label: String) -> Result<(), Stri
     Ok(())
 }
 
-/// Close every Browser tab and show the website home in a fresh first tab. Called after an
-/// in-app sign-in (and on cancel): the login flow can leave Nexon/SSO tabs behind, and with
-/// more servers coming (private servers, the JP/KR/CN clients) keeping a fixed home page is
-/// more robust than tracking every URL a login flow may open.
-#[tauri::command]
-pub async fn browser_reset_home(app: AppHandle) -> Result<(), String> {
-    let labels: Vec<String> = {
-        let mut t = TABS.lock().unwrap();
-        let labels = t.list.iter().map(|x| x.label.clone()).collect::<Vec<_>>();
-        t.list.clear();
-        t.active = None;
-        // Let the next tab take the plain first-tab label again.
-        t.next = 0;
-        labels
-    };
-    for label in labels {
-        if let Some(wv) = app.get_webview(&label) {
-            let _ = wv.close();
-        }
-        crate::userscripts::tab_closed(&label);
-    }
-    open_tab(&app, parse_url(SITE_HOME)?, true)?;
-    emit_tabs(&app);
-    Ok(())
-}
-
 /// Exe theme colors for the website (`{bg, surface, input, text, muted, border,
 /// accent, accentBg, accentBorder, font, dark}`). Applied now and on every later page load.
 #[tauri::command]
@@ -565,14 +724,30 @@ pub fn browser_set_theme(app: AppHandle, theme: serde_json::Value) -> Result<(),
             }
         }
     }
+    let bg = clean.get("bg").and_then(|v| v.as_str()).and_then(hex_color);
     let json = serde_json::Value::Object(clean).to_string();
     *THEME_JSON.lock().unwrap() = json.clone();
     // Only the first page load reads THEME_JSON via the start script, so push it to the live pages.
     let labels: Vec<String> = TABS.lock().unwrap().list.iter().map(|x| x.label.clone()).collect();
     for l in labels {
         if let Some(wv) = app.get_webview(&l) {
+            if let Some(c) = bg {
+                let _ = wv.set_background_color(Some(c));
+            }
             let _ = wv.eval(format!("window.__mpApplyTheme && window.__mpApplyTheme({})", json));
         }
     }
     Ok(())
+}
+
+/// "#rrggbb" -> Tauri's webview background colour.
+fn hex_color(s: &str) -> Option<tauri::webview::Color> {
+    let h = s.trim().trim_start_matches('#');
+    if h.len() != 6 || !h.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some(tauri::webview::Color(r, g, b, 255))
 }

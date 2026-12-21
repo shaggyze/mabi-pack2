@@ -58,6 +58,8 @@ Detailed documentation is in [docs/](docs/README.md).
   - Choose which files to update, or check and patch every Mabinogi install on the PC.
   - A saved ignore list protects your own files from being overwritten.
 - **Launch** without the Nexon Launcher. Maintenance and region blocks are reported before the game starts.
+- **Launch All**: starts every signed-in profile one at a time. A community mod can declare Launch All support and a `launch_all_env`; the launcher sets that variable during Launch All so the mod's overlay can tile the clients into screen quadrants.
+- **Window memory**: remembers the main window position and size across restarts on Windows and Linux.
 - **Four hooks**: commands that run before patch, after patch, before launch and after launch. The hooks and the ignore list are shared by the desktop app, the CLI and the REST API.
 - **News**: the Nexon Mabinogi news feed on the Dashboard and in the CLI.
 - **Private servers**: launch with a custom login IP and port.
@@ -109,7 +111,7 @@ curl.exe -L --create-dirs -o "%LOCALAPPDATA%\Programs\mabi-patcher\mabi-patcher.
 start "" "%LOCALAPPDATA%\Programs\mabi-patcher\mabi-patcher.exe"
 ```
 
-**Windows with Git Bash, and Linux/macOS**: one shell script does the same, adds the launcher, and installs `Auryn.exe` beside mabi-patcher when the site folder or your Patreon package provides it:
+**Windows with Git Bash, and Linux/macOS**: one shell script does the same and adds the launcher:
 
 ```sh
 curl -fsSL https://shaggyze.website/mabipatcher/install.sh | bash
@@ -124,10 +126,36 @@ The script is [`scripts/install.sh`](scripts/install.sh) and can be pasted strai
 | `MABI_PATCHER_BIN=<folder>` | Linux/macOS: where the launcher symlink goes (default `~/.local/bin`) |
 | `MABI_PATCHER_NO_DESKTOP=1` | skip the desktop entry / shortcuts |
 | `MABI_PATCHER_LAUNCH=1` | start the app after installing |
-| `MABI_AURYN_PATH=<file>` | install this `Auryn.exe` (Patreon package) |
-| `MABI_AURYN_URL=<url>` | download `Auryn.exe` from a link you are allowed to use |
 
-Auryn Client Patches is a community mod on the site behind a Patreon role, so it has no anonymous download; the installer places it when you hand it the file or link, and otherwise points at mabi-patcher > Mods > Community Mods.
+**Linux (Wine/Proton)**: the NSIS/MSI installers are Windows-only. On Linux the same script installs the native GUI, puts the Windows `mabi-patcher.exe` helper beside it, then detects or sets up a Wine/Proton runner:
+
+- reuses an existing game install (any of the known install layouts) and its prefix when one is found (no second 16 GB copy);
+- otherwise prefers an installed Proton (GE-Proton/custom, then Steam Proton), then system Wine, then downloads GE-Proton 11-17 into the install folder, or installs Wine with the package manager;
+- initialises the prefix if needed and applies the Mabinogi DLL overrides (`vcruntime140`, `vcruntime140_1`, `msvcp140`, `concrt140`, `dbghelp` = `native,builtin`);
+- writes `~/.config/mabi-patcher/wine.env` with the runner, prefix and default game folder, so the app launches the game without any environment variables (inspect with `mabi-patcher wine-info`).
+
+Linux options in addition to the table above:
+
+| variable | effect |
+|---|---|
+| `MABI_PATCHER_RUNNER` | `auto` (default), `proton` or `wine`: force Proton or system Wine |
+| `MABI_PATCHER_PROTON_DIR=<dir>` | use this Proton/GE-Proton folder (contains `proton`) |
+| `MABI_PATCHER_PROTON_URL=<url>` | download GE-Proton from this `.tar.gz` instead of GitHub |
+| `MABI_PATCHER_WINE=<file>` | use this Wine binary |
+| `MABI_PATCHER_PREFIX=<dir>` | Wine prefix to use/create |
+| `MABI_PATCHER_COMPAT=<dir>` | Proton compat dir (prefix is `<dir>/pfx`) |
+| `MABI_PATCHER_GAME_PATH=<dir>` | game appdata folder to record |
+| `MABI_WINE_ENV_FILE=<file>` | where to write `wine.env` |
+| `MABI_PATCHER_INSTALL_WINE` | `auto` (default), `0` or `1`: whether to install system Wine with the package manager |
+| `MABI_PATCHER_SKIP_WINE_SETUP=1` | install the files only; skip runner/prefix setup |
+| `MABI_PATCHER_FORCE_SETUP=1` | ignore an existing `wine.env` and detect/configure afresh |
+
+When the matching `MABI_PATCHER_*` variable is unset, process-environment values act as explicit options, matching what the app prefers at launch: `WINEPREFIX`, `STEAM_COMPAT_DATA_PATH`, `MABI_GAME_PATH`, `MABI_WINE_EXE` (recorded in `wine.env`), `STEAM_COMPAT_CLIENT_INSTALL_PATH`, and `MABI_WINE`/`WINE` as the runner (`MABI_PATCHER_*` wins). `MABI_PATCHER_DIR` defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/mabi-patcher`; profiles/config hints are read from both `$XDG_CONFIG_HOME` and `~/.config`. A `MABI_WINE` that is a `proton` script or a `proton-*` wrapper is treated as Proton; wrappers own their prefix, so the installer skips `wineboot`/overrides for them, and a game that only lives in a Proton `*/pfx` is never handed to system Wine as its prefix.
+
+The first launch on a fresh Linux setup takes longer while the prefix is initialised; the installer does that ahead of time (a `proton-*` wrapper keeps its own prefix, which is initialised on its first launch). See [docs/README_LINUX_WINE.md](docs/README_LINUX_WINE.md#installing-on-linux) for what the installer does step by step.
+
+Community mods (including companion programs that run alongside the game) are installed from inside the app under **Mods › Online (website)**, or as a `.mod` package in the `mods` folder next to the program. See [docs/GUI.md](docs/GUI.md#mods).
+
 ## Download and build
 
 Each [release](https://github.com/shaggyze/mabi-pack2/releases/latest) carries `mabi-patcher.exe` (portable desktop app and CLI), the NSIS and MSI installers and `mabi-pack2_batches.zip`. The newest exe is always at <https://github.com/shaggyze/mabi-pack2/releases/latest/download/mabi-patcher.exe>.
@@ -172,17 +200,20 @@ cargo build --release --bin mabi-patcher
 
 The result is `target\release\mabi-patcher.exe`.
 
-### Linux / Steam Deck (CLI)
+### Linux / Steam Deck
 
-Requirements: Rust (stable) and a C compiler (`build-essential` or your distribution's equivalent).
+The easiest path is [`scripts/install.sh`](scripts/install.sh) (see [Install](#install)): it installs the native GUI and the Windows helper, then detects or sets up Wine/Proton and the prefix. To build from source instead:
+
+Requirements: Rust (stable), a C compiler (`build-essential` or your distribution's equivalent) and for the GUI the Tauri 2 packages listed in [docs/README_LINUX_WINE.md](docs/README_LINUX_WINE.md#1-prerequisites-linux--wine).
 
 ```sh
 git clone https://github.com/shaggyze/mabi-pack2.git
 cd mabi-pack2
-./build-linux.sh        # → release/mabi-patcher-linux-x86_64
+./build-linux.sh        # → release/mabi-patcher-linux-x86_64 + release/mabi-patcher-gui-linux-x86_64
+./build-wine.sh         # → release/mabi-patcher-win-x86_64.exe (the helper; cross-compiles with cargo-xwin)
 ```
 
-To launch the game on Linux, you also need the **Windows** `mabi-patcher.exe` next to the Linux binary (or set `MABI_WINE_EXE`). The game's sign-in pieces have to run inside the Wine prefix. See [docs/LAUNCH.md](docs/LAUNCH.md#linux-steam-deck-and-wine).
+To launch the game on Linux, you also need the **Windows** `mabi-patcher.exe` next to the Linux binary (or set `MABI_WINE_EXE`), plus Wine or Proton. The game's sign-in pieces have to run inside the Wine prefix. `mabi-patcher wine-info` shows what the launcher detected; see [docs/LAUNCH.md](docs/LAUNCH.md#linux-steam-deck-and-wine).
 
 More detail (build scripts, pre-commit checks, tests, CI) is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
@@ -338,8 +369,16 @@ mabi-patcher config show
 ### Linux / Steam Deck
 
 ```sh
+mabi-patcher wine-info                              # show detected runner, prefix and helper
+mabi-patcher update -g "$HOME/.wine/drive_c/Nexon/Library/mabinogi"
+mabi-patcher launch -c "$HOME/.wine/drive_c/Nexon/Library/mabinogi" --no-wait
+```
+
+On Linux `launch` finds the Wine/Proton runner, prefix and Windows helper from the environment, the installer's `wine.env`, or auto-detection (see [docs/LAUNCH.md](docs/LAUNCH.md#linux-steam-deck-and-wine)). Explicit overrides still work:
+
+```sh
 export WINEPREFIX="$HOME/Games/mabinogi"
-export MABI_WINE=wine64          # optional: Wine runner (default: wine)
+export MABI_WINE=wine64          # optional: Wine binary/wrapper or a Proton proton script
 mabi-patcher launch -c "$WINEPREFIX/drive_c/Nexon/Library/mabinogi" --no-wait
 ```
 
@@ -378,6 +417,7 @@ Any MCP client works: run the binary with the single argument `mcp`. See [docs/M
 | [docs/SESSION.md](docs/SESSION.md) | Profiles, sessions and settings files. |
 | [docs/NXL_PATCHER.md](docs/NXL_PATCHER.md) | The patcher. |
 | [docs/LAUNCH.md](docs/LAUNCH.md) | Launching on Windows and under Wine. |
+| [docs/README_LINUX_WINE.md](docs/README_LINUX_WINE.md) | Installing, building and running on Linux with Wine/Proton. |
 | [docs/PACK_FORMAT.md](docs/PACK_FORMAT.md) | The `.it` and `.pack` formats. |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Building, testing, CI and known issues. |
 

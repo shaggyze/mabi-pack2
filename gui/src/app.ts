@@ -280,12 +280,6 @@ const DEFAULT_MOD_CATALOG_URL = "https://shaggyze.website/mabipatcher/mods";
 /** The website's versioned catalog (JSON): mods with every revision. */
 const SITE_MOD_CATALOG_API = "https://shaggyze.website/api/mods/catalog";
 const SITE_HOME = "https://shaggyze.website/mabipatcher/";
-/**
- * Nexon's sign-in page, opened in the app's own browser tab by the in-app login flow.
- * Same parameters the isolated login window used: launcher return_url, autologin off.
- */
-const NEXON_LOGIN_URL = "https://www.nexon.com/account/en/login?autologin=false&return_url=https%3A%2F%2Fnxl.nxfs.nexon.com%2F";
-
 /** Signed-in website account (subset of `/api/auth/me`). */
 interface SiteAccount { username: string; displayName?: string; }
 
@@ -2428,6 +2422,7 @@ class App {
             return await invoke("mods_ui_feature", {
                 feature: "launch_all",
                 modFilesEnabled: this.config.mod_install_mod_files !== false,
+                gamePath: (this.config.patcher_game_path || "").trim() || null,
             }) as boolean;
         } catch { return false; }
     }
@@ -5293,13 +5288,19 @@ class App {
     /** Set by restoreProfileSession when Nexon refused the stored session for good. */
     private restoreReloginDetail: string | null = null;
 
-    /** After restoreProfileSession failed: try one automatic re-login when Nexon
-     *  refused the session, or when auto-login is on and the session is past its
-     *  expiry. True when that automatic attempt ran; the user is never asked. */
+    /** After restoreProfileSession failed: when Nexon refused the stored session (401),
+     *  promptRelogin clears leftover pipes/programs and retries the session once. If it
+     *  is still refused, logging in / clearing the login cache is left to the user; the
+     *  automatic re-login only runs when auto-login is on and the session simply passed
+     *  its local expiry (no 401 seen yet). True when the caller should stop here. */
     private async promptReloginAfterRestore(p: any): Promise<boolean> {
         const detail = this.restoreReloginDetail;
-        if (detail === null && !(p?.auto_login && this.profileSessionExpired(p) && p.is_official !== false)) return false;
-        await this.promptRelogin(detail ?? undefined);
+        if (detail !== null) {
+            await this.promptRelogin(detail);
+            return true;   // handled: wait for the user to press Log in with Nexon (or Reset Cache)
+        }
+        if (!(p?.auto_login && this.profileSessionExpired(p) && p.is_official !== false)) return false;
+        await this.promptRelogin();
         return true;
     }
 
@@ -5656,89 +5657,6 @@ class App {
         try { await invoke("launcher_set_active_profile", { id: saved.profileId }); } catch { /* next save retries */ }
     }
 
-    /**
-     * Sign in through Nexon's own page opened in the APP's browser tab instead of a
-     * separate OS window: the browser webview shares this app's WebView2 cookie store,
-     * so a normal sign-in there is readable by `nexon_poll_browser_login`. It switches
-     * to the Browser tab, opens one tab (Google/social SSO links open their own tabs),
-     * and once the session appears it closes the tab and returns to the Launcher tab.
-     * Returns the same shape as `nexon_login_webview`, or null when it gives up (the
-     * caller then falls back to the isolated window).
-     */
-    private async nexonLoginInBrowser(): Promise<{ session: any; expiresIn: number } | null> {
-        let label: string | null = null;
-        try {
-            // Drop stale Nexon cookies first: this store is shared with the user's normal
-            // browsing, and picking up another account's cookie is exactly the mix-up the
-            // profile fingerprints guard against.
-            // `clear_nexon_login` is the registered command; it is `clear_nexon_cookies` plus
-            // the login-state reset, so it is the right one to call here.
-            await invoke("clear_nexon_login").catch(() => {});
-            if (!this.isBrowserTabActive()) {
-                document.querySelector('.nav-item[data-tab="browser"]')?.dispatchEvent(new Event("click"));
-                await new Promise((r) => window.setTimeout(r, 150));
-            }
-            label = await invoke("browser_new_tab", { url: NEXON_LOGIN_URL }) as string;
-            this.setLauncherStatus(this.t("launcher_login_popup"), "busy");
-            // Prefill the account's email in Nexon's own form: it is the one field we know
-            // and it saves typing on every re-login. Best effort only.
-            const email = (this.activeProfile()?.email || "").trim();
-            if (email) {
-                const js = `(() => {
-                    const want = ${JSON.stringify(email)};
-                    const pick = () => document.querySelector('input[type=email], input#email, input[name=email], input[autocomplete=username]');
-                    const apply = () => {
-                        const el = pick();
-                        if (!el) return false;
-                        if (!el.value) {
-                            el.focus();
-                            el.value = want;
-                            el.dispatchEvent(new Event('input', { bubbles: true }));
-                            el.dispatchEvent(new Event('change', { bubbles: true }));
-                            el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
-                        }
-                        return true;
-                    };
-                    if (apply()) return;
-                    let n = 0;
-                    const timer = setInterval(() => { if (apply() || ++n > 60) clearInterval(timer); }, 250);
-                })();`;
-                for (const delay of [900, 2500]) {
-                    await new Promise((r) => window.setTimeout(r, delay));
-                    await invoke("browser_eval", { js }).catch(() => {});
-                }
-            }
-            const deadline = Date.now() + 10 * 60 * 1000;
-            while (Date.now() < deadline) {
-                await new Promise((r) => window.setTimeout(r, 2000));
-                // Stop at once if the user closed the login tab instead of polling 10 min.
-                const tabsNow = await invoke("browser_tabs").catch(() => null) as { tabs?: { label: string }[] } | null;
-                if (label && tabsNow?.tabs && !tabsNow.tabs.some((tb) => tb.label === label)) {
-                    return null;   // user closed the login tab: fall back to the login window
-                }
-                const res = await invoke("nexon_poll_browser_login", { profileId: this.activeProfileId || null })
-                    .catch(() => null) as { session?: any; expiresIn?: number } | null;
-                if (res?.session) {
-                    const expiresIn = Number(res.expiresIn ?? 0) || 0;
-                    label = null;
-                    // Start the Browser tab clean: close everything the sign-in left open
-                    // (Nexon, Google/SSO, any server page) and show the site home in the
-                    // first tab. More durable than tracking every login URL, which only
-                    // grows with the private and JP/KR/CN servers.
-                    await invoke("browser_reset_home").catch(() => {});
-                    document.querySelector('.nav-item[data-tab="launcher"]')?.dispatchEvent(new Event("click"));
-                    return { session: res.session, expiresIn };
-                }
-            }
-            return null;
-        } catch (e) {
-            this.log(`${this.t("log_tag_launcher")} in-app browser sign-in unavailable: ${String(e)}`, "warn");
-            return null;
-        } finally {
-            if (label) await invoke("browser_reset_home").catch(() => {});
-        }
-    }
-
     private async launcherDoLogin() {
         const active = this.activeProfile();
         if (active?.is_launcher_imported) {
@@ -5765,11 +5683,8 @@ class App {
 
         try {
             this.setLauncherStatus(this.t("launcher_login_popup"), "busy");
-            // The popup window is the primary sign-in: an isolated WebView2 with its own
-            // cookie store and its own completion poll, which closes itself once the
-            // session is captured. The in-app Browser tab flow missed completions and
-            // left its tab open too often, so it is only the fallback when the window
-            // cannot be opened at all.
+            // The popup window is the sign-in: an isolated webview with its own cookie
+            // store and completion poll, which closes itself once the session is captured.
             let result: any = null;
             let popupError: any = null;
             try {
@@ -5785,15 +5700,13 @@ class App {
             }
             if (!result) {
                 const popupMsg = this.cleanErr(popupError ?? "");
-                // Closing the window or letting it time out is the user's choice: do not
-                // reopen anything in the Browser tab for that.
+                // Closing the window or letting it time out is the user's choice; say why
+                // the window could not open otherwise, and let them try again.
                 const userCancelled = /closed without logging in|Timed out waiting/i.test(popupMsg);
                 if (!userCancelled) {
-                    this.log(`${this.t("log_tag_launcher")} login window unavailable (${popupMsg}); trying the in-app browser`, "warn");
-                    const inApp = await this.nexonLoginInBrowser();
-                    if (inApp) result = inApp;
+                    this.log(`${this.t("log_tag_launcher")} login window unavailable (${popupMsg})`, "warn");
                 }
-                if (!result) throw popupError ?? new Error(popupMsg);
+                throw popupError ?? new Error(popupMsg);
             }
             this.launcherSession = result.session;
             if (!this.activeProfileId) {
@@ -5895,17 +5808,14 @@ class App {
 
     /** "Open it for me": start the official launcher so the user can sign in there,
      *  then pull the session it writes with the normal import path. */
-    /**
-     * Close this app's Nexon SDK pipes so the Nexon Launcher, or another program that wants the
-     * same fixed pipe name, can take it. A stale holder used to make the launcher's login fail
-     * until mabi-patcher was closed; this is the in-app equivalent.
-     */
-    private async releaseNexonPipes() {
-        const btn = document.getElementById("btn-launcher-release-pipes") as HTMLButtonElement | null;
-        if (btn) btn.disabled = true;
+    /** Run the Cleanup leftovers action (SDK pipes, stale helpers, stale login folders/temp
+     *  files). Shared by the Settings button and the automatic 401 cleanup + retry. */
+    private async runCleanupLeftovers(clientDir?: string | null): Promise<{
+        pipe?: string; kept?: boolean; stopped?: number; killed?: string[]; webviews?: number; profiles?: number; companionTemp?: number;
+    } | null> {
         try {
             const res = await invoke("cleanup_leftovers", {
-                clientDir: (document.getElementById("launcher-client-dir") as HTMLInputElement)?.value?.trim() || this.config.patcher_game_path || null,
+                clientDir: clientDir || (document.getElementById("launcher-client-dir") as HTMLInputElement)?.value?.trim() || this.config.patcher_game_path || null,
             }) as {
                 pipe?: string; kept?: boolean; stopped?: number; killed?: string[]; webviews?: number; profiles?: number; companionTemp?: number;
             } | null;
@@ -5914,12 +5824,28 @@ class App {
             const profiles = res?.profiles ?? 0;
             let msg = this.t("launcher_cleanup_done", [String(killed), String(webviews), String(profiles)]);
             if (res?.kept) msg += " — " + this.t("launcher_cleanup_kept");
-            this.setLauncherStatus(msg, "ok");
             this.log(`${this.t("log_tag_launcher")} ${msg} ${res?.pipe ?? ""}`, "info");
+            return res;
         } catch (e) {
-            const msg = this.t("launcher_pipes_release_failed", [this.cleanErr(e)]);
-            this.setLauncherStatus(msg, "error");
-            this.log(`${this.t("log_tag_launcher")} ${msg}`, "error");
+            this.log(`${this.t("log_tag_launcher")} ${this.t("launcher_cleanup_failed", [this.cleanErr(e)])}`, "warn");
+            return null;
+        }
+    }
+
+    /** "Clean up leftover pipes..." in Settings. */
+    private async releaseNexonPipes() {
+        const btn = document.getElementById("btn-launcher-release-pipes") as HTMLButtonElement | null;
+        if (btn) btn.disabled = true;
+        try {
+            const res = await this.runCleanupLeftovers(null);
+            if (res) {
+                const killed = res.killed?.length ?? 0;
+                let msg = this.t("launcher_cleanup_done", [String(killed), String(res.webviews ?? 0), String(res.profiles ?? 0)]);
+                if (res.kept) msg += " — " + this.t("launcher_cleanup_kept");
+                this.setLauncherStatus(msg, "ok");
+            } else {
+                this.setLauncherStatus(this.t("launcher_cleanup_failed", [this.t("launcher_session_expired")]), "error");
+            }
         } finally {
             if (btn) btn.disabled = false;
         }
@@ -6095,6 +6021,7 @@ class App {
     private suppressReloginPrompt = false;
     /** Client PID from the last successful launch (for the ready-flag handshake). */
     private lastLaunchedPid = 0;
+    private lastLaunchedClientDir = "";
     /** One automatic re-login attempt at a time, per profile. */
     private reloginAttempt: Record<string, boolean> = {};
     /** The single red "could not log in again" line is not repeated for this long. */
@@ -6105,50 +6032,38 @@ class App {
      *  noteReloginFailure(). */
     private reloginQuiet = false;
 
-    /** Called when Nexon refused the stored session and it could not be refreshed.
-     *  There is no confirmation dialog: the re-login is attempted right away and the
-     *  result decides what happens next. Returns true when the profile is signed in
-     *  again, so a launch that failed can continue once. On failure exactly one red
-     *  console line is written per profile+message per 10 minutes. */
+    /** Called when Nexon refused the stored session (401) or could not refresh it.
+     *  With a stored session, a 401 is usually a stale helper/pipe left over from an
+     *  earlier client: clear leftover pipes/programs once, then re-check the stored
+     *  session. If that restores it, return true so the caller can retry once.
+     *  If it still fails, do NOT log out or open the login window: the user decides
+     *  whether to press Log in with Nexon or clear the login cache in Settings. */
     private async promptRelogin(detail?: string): Promise<boolean> {
         const pid = this.activeProfileId || "__default__";
         const reason = this.cleanErr(detail ?? "") || this.t("launcher_session_expired");
-        const failure = this.t("launcher_relogin_auto_failed", [reason]);
         if (this.reloginAttempt[pid]) return false;    // already trying: never loop
         const active = this.activeProfile();
         if (active && active.is_official === false) return false;   // private server: no Nexon login
-        if (this.suppressReloginPrompt) {
-            // "Launch All" walks the profiles one by one: report, do not hijack the window.
-            this.noteReloginFailure(pid, failure);
-            return false;
-        }
+        const hasStoredSession = !!(active?.has_session || active?.is_launcher_imported || this.launcherSession);
         this.reloginAttempt[pid] = true;
         this.reloginQuiet = true;
-        this.setLauncherStatus(this.t("launcher_session_expired"), "error");
-        this.log(`${this.t("log_tag_launcher")} ${this.t("log_relogin_attempt")}`, "info");
         try {
-            if (active?.is_launcher_imported) {
-                this.switchToLauncherTab();
-                if (active.imported_from === "nexon_launcher") {
-                    // The official launcher still holds the cookies: re-import them. Use the
-                    // return value: a failed import leaves the previous (expired) session in
-                    // place, so testing this.launcherSession would claim success.
-                    if (await this.launcherImportSession() && this.launcherSession) return true;
-                } else {
-                    this.log(`${this.t("log_tag_launcher")} ${this.t("launcher_imported_no_webview", [active.imported_from || active.profile_type || "launcher"])}`, "warn");
+            if (hasStoredSession) {
+                this.setLauncherStatus(this.t("launcher_session_expired"), "error");
+                this.log(`${this.t("log_tag_launcher")} ${this.t("log_relogin_cleanup_attempt")}`, "info");
+                await this.runCleanupLeftovers(active?.client_dir || this.config.patcher_game_path || null);
+                // Re-check the stored session after the cleanup; the backend saves any refresh.
+                if (active && await this.restoreProfileSession(active)) {
+                    this.setLauncherStatus(this.t("launcher_status_ok"), "ok");
+                    return true;
                 }
-            } else {
-                // Nexon's own page in the login window: it signs in from the cookies it
-                // kept and only asks for the password when Nexon wants it.
-                this.launcherDoLogout();
-                this.switchToLauncherTab();
-                await this.launcherDoLogin();
-                if (this.launcherSession) return true;
             }
-            this.noteReloginFailure(pid, failure);
+            // Cleanup did not restore the session: leave the next step to the user.
+            if (!this.suppressReloginPrompt) this.switchToLauncherTab();
+            this.noteReloginFailure(pid, this.t("launcher_relogin_manual_needed", [reason]));
             return false;
         } catch (e) {
-            this.noteReloginFailure(pid, failure + " (" + this.cleanErr(e) + ")");
+            this.noteReloginFailure(pid, this.t("launcher_relogin_manual_needed", [reason + " (" + this.cleanErr(e) + ")"]));
             return false;
         } finally {
             this.reloginQuiet = false;
@@ -6167,7 +6082,7 @@ class App {
         this.log(`${this.t("log_tag_launcher")} ${message}`, "error");
     }
 
-    private async launcherDoLaunch(retriedAfterRelogin = false): Promise<void> {
+    private async launcherDoLaunch(retriedAfterRelogin = false, launchAll = false): Promise<void> {
         const isCustomServer = !this.activeProfileIsOfficial;
         if (!isCustomServer && !this.launcherSession) {
             this.setLauncherStatus(this.t("launcher_login_first"), "error");
@@ -6176,11 +6091,14 @@ class App {
         if (!isCustomServer) {
             const active = this.launcherProfiles.find(p => p.id === this.activeProfileId);
             if (this.profileSessionExpired(active) && !(await this.restoreProfileSession(active))) {
-                // Past its expiry and Nexon would not renew it: one automatic attempt,
-                // then carry this launch on if that signed us back in.
-                if (retriedAfterRelogin) return;
+                // Past its expiry and Nexon would not renew it: clear leftovers and retry
+                // the stored session once, then carry this launch on if that signed us back in.
+                if (retriedAfterRelogin) {
+                    this.noteReloginFailure(this.activeProfileId || "__default__", this.t("launcher_relogin_manual_needed", [this.restoreReloginDetail ?? this.t("launcher_session_expired")]));
+                    return;
+                }
                 if (!(await this.promptRelogin(this.restoreReloginDetail ?? undefined))) return;
-                return this.launcherDoLaunch(true);
+                return this.launcherDoLaunch(true, launchAll);
             }
         }
         let clientDir = (document.getElementById("launcher-client-dir") as HTMLInputElement).value.trim();
@@ -6205,7 +6123,8 @@ class App {
         // same window slot/cascade position in single launches and Launch All.
         const profileSlot = (this.launcherProfiles || []).findIndex((p) => p.id === this.activeProfileId);
         const slotIndex = profileSlot >= 0 ? Math.min(profileSlot + 1, 16) : 1;
-        this.lastLaunchedPid = 0;
+        // Launch All context: lets a mod's integration auto-tile the clients into quadrants.
+        // this.lastLaunchedPid = 0;
 
         this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_launching_from", [clientDir])}${isCustomServer ? " " + this.t("log_launcher_custom_server_suffix", [this.activeProfileLoginIp]) : ""}`, "info");
         if (preLaunchCmd) this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_pre_launch", [preLaunchCmd])}`, "info");
@@ -6224,14 +6143,20 @@ class App {
                 profileId: this.activeProfileId || null,
                 profileName: this.activeProfileName() || null,
                 slotIndex,
+                launchAll,
             }) as any;
             if (r.relogin_required) {
                 btn.disabled = false;
-                if (retriedAfterRelogin) return;
-                if (await this.promptRelogin(this.cleanErr(r.error ?? "") || undefined)) return this.launcherDoLaunch(true);
+                const reason = this.cleanErr(r.error ?? "") || this.t("launcher_session_expired");
+                if (retriedAfterRelogin) {
+                    this.noteReloginFailure(this.activeProfileId || "__default__", this.t("launcher_relogin_manual_needed", [reason]));
+                    return;
+                }
+                if (await this.promptRelogin(reason)) return this.launcherDoLaunch(true, launchAll);
                 return;
             }
             this.lastLaunchedPid = Number(r.pid) || 0;
+            this.lastLaunchedClientDir = clientDir;
             if (r.session) {
                 // The launch may have refreshed an expired AToken (401 → autologin) — keep it
                 // (and persist the renewed NxLSession expiry on the active profile).
@@ -6254,8 +6179,12 @@ class App {
             // Any failed token refresh means the stored session is dead: offer a fresh login.
             if (this.isReloginError(e)) {
                 btn.disabled = false;
-                if (retriedAfterRelogin) return;
-                if (await this.promptRelogin(this.cleanErr(e))) return this.launcherDoLaunch(true);
+                const reason = this.cleanErr(e);
+                if (retriedAfterRelogin) {
+                    this.noteReloginFailure(this.activeProfileId || "__default__", this.t("launcher_relogin_manual_needed", [reason]));
+                    return;
+                }
+                if (await this.promptRelogin(reason)) return this.launcherDoLaunch(true, launchAll);
                 return;
             }
             const err = this.cleanErr(e);
@@ -6313,44 +6242,27 @@ class App {
                     this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_skip_not_logged_in", [p.name])}`, "warn");
                     continue;
                 }
-                let windowsBefore = 0;
-                try { windowsBefore = await invoke("launcher_client_windows") as number; } catch {}
+                // let windowsBefore = 0;
+                // try { windowsBefore = await invoke("launcher_client_windows") as number; } catch {}
                 this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_launching_profile", [String(i + 1), String(list.length), p.name])}`, "info");
-                await this.launcherDoLaunch();
+                await this.launcherDoLaunch(false, true);
                 launched++;
-                // One client at a time: wait until this profile's client is actually up before
-                // starting the next. Firing every client at once is the state NGS terminates.
-                try {
-                    const ready = await invoke("launcher_wait_client_windows", {
-                        count: windowsBefore + 1,
-                        timeoutSecs: 180,
-                    }) as boolean;
-                    if (!ready) {
-                        this.log(`${this.t("log_tag_launcher")} ${this.t("launcher_wait_client_timeout")}`, "warn");
-                    }
-                } catch {}
-                // Companion handshake (ready flag): wait until its overlay/payload are in and
-                // the anti-cheat side is armed for this client before starting the next profile.
-                // Only runs when a mod declares the integration and the hook program is running;
-                // installs without a companion skip it instantly and log nothing.
-                const launchedPid = this.lastLaunchedPid;
-                const hookCmd = ((this.sharedConfig.hooks.after_launch || this.sharedConfig.hooks.before_launch || "") || "").trim();
-                if (launchedPid && hookCmd) {
+                // Delay between clients: wait for this client's companion ready flag
+                // (BlackCipher mapped + overlay injected, written by the companion after both)
+                // and then let the NGS splash/BC settle before starting the next profile.
+                // Starting profile 2 while profile 1 is still initialising makes both
+                // clients race the same BC/NGS session.
+                if (i < list.length - 1 && this.lastLaunchedPid) {
+                    this.log(`${this.t("log_tag_launcher")} Waiting for client ${this.lastLaunchedPid} to be ready before launching the next profile...`, "info");
                     try {
-                        const comp = await invoke("monitor_wait_ready", {
-                            pid: launchedPid,
-                            timeoutSecs: 180,
-                            hookCmd,
-                            clientDir: (document.getElementById("launcher-client-dir") as HTMLInputElement)?.value?.trim() || this.config.patcher_game_path || null,
-                        }) as { ready?: boolean; monitor?: boolean } | null;
-                        if (comp?.monitor) {
-                            if (comp.ready) {
-                                this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_monitor_ready", [String(launchedPid)])}`, "info");
-                            } else {
-                                this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_monitor_timeout", [String(launchedPid)])}`, "warn");
-                            }
-                        }
-                    } catch {}
+                        await invoke("monitor_wait_ready", {
+                            pid: this.lastLaunchedPid,
+                            timeoutSecs: 90,
+                            hookCmd: null,
+                            clientDir: this.lastLaunchedClientDir || null,
+                        });
+                    } catch (e) { /* fall through to the settle delay */ }
+                    await new Promise((res) => setTimeout(res, 12000));
                 }
             }
             if (prevId) {
@@ -6515,6 +6427,11 @@ class App {
         return document.getElementById("browser")?.classList.contains("active") ?? false;
     }
 
+    /** A blank New Tab page (about:blank/data:) has no address and is labelled "New tab". */
+    private browserUrlIsBlank(url: string | undefined | null): boolean {
+        return !url || url === "about:blank" || url.startsWith("data:");
+    }
+
     private async showBrowserTab(url?: string) {
         if (!isTauri()) return;
         // The Scripts panel covers the page area; the webview stays hidden until it closes.
@@ -6533,7 +6450,6 @@ class App {
             return;
         }
         this.pushBrowserTheme();
-        this.renderNexonLoginTab();
         if (this.browserPoll === undefined) this.browserPoll = window.setInterval(() => this.pollBrowser(), 1000);
         this.pollBrowser();
     }
@@ -6579,69 +6495,9 @@ class App {
                     this.lastSiteCheck = Date.now();
                     this.refreshSiteAccount();
                 }
-                addr.value = s.url;
+                addr.value = this.browserUrlIsBlank(s.url) ? "" : s.url;
             }
         } catch { /* webview closing */ }
-    }
-
-    // The Nexon login window is a separate, isolated webview (intentionally: it keeps
-    // accounts from sharing cookies). It still belongs in the Browser tab strip while
-    // it is open, so it can be brought back with one click.
-    private nexonLoginOpen = false;
-    private nexonLoginSwitchedTab = false;
-    private tabBeforeNexonLogin: string | null = null;
-
-    private showNexonLoginTab() {
-        if (this.nexonLoginOpen) return;
-        this.nexonLoginOpen = true;
-        const activeTab = document.querySelector(".nav-item.active")?.getAttribute("data-tab") || null;
-        this.tabBeforeNexonLogin = activeTab;
-        // Always bring the sign-in into view: a separate OS window can end up behind
-        // the launcher, and the pseudo-tab only exists once the Browser tab has
-        // rendered its strip -- so switching (and creating the tab on demand) is what
-        // makes the login discoverable instead of invisible.
-        if (activeTab !== "browser") {
-            this.nexonLoginSwitchedTab = true;
-            document.querySelector('.nav-item[data-tab="browser"]')?.dispatchEvent(new Event("click"));
-        }
-        this.renderNexonLoginTab();
-        // showBrowserTab may still be creating the webview, which re-renders the strip.
-        window.setTimeout(() => this.renderNexonLoginTab(), 80);
-        window.setTimeout(() => this.renderNexonLoginTab(), 400);
-    }
-
-    private hideNexonLoginTab() {
-        if (!this.nexonLoginOpen) return;
-        this.nexonLoginOpen = false;
-        document.getElementById("browser-nexon-login-tab")?.remove();
-        const back = this.tabBeforeNexonLogin;
-        this.tabBeforeNexonLogin = null;
-        if (this.nexonLoginSwitchedTab && back && back !== "browser") {
-            document.querySelector('.nav-item[data-tab="' + back + '"]')?.dispatchEvent(new Event("click"));
-        }
-        this.nexonLoginSwitchedTab = false;
-    }
-
-    /** Keep the "Nexon Login" pseudo-tab last in the strip; renderBrowserTabs rebuilds
-     *  the strip, so this is called again after every rebuild. */
-    private renderNexonLoginTab() {
-        const strip = document.getElementById("browser-tabs");
-        if (!strip || !this.nexonLoginOpen) return;
-        document.getElementById("browser-nexon-login-tab")?.remove();
-        const el = document.createElement("div");
-        el.id = "browser-nexon-login-tab";
-        el.className = "browser-tab nexon-login-tab";
-        el.setAttribute("role", "tab");
-        el.title = this.t("browser_nexon_login_tab_hint");
-        const name = document.createElement("span");
-        name.className = "browser-tab-title";
-        name.textContent = this.t("browser_nexon_login_tab");
-        el.appendChild(name);
-        el.addEventListener("click", () => {
-            if (this.scriptsOpen) this.closeScriptsPanel();
-            invoke("nexon_login_focus").catch(() => {});
-        });
-        strip.appendChild(el);
     }
 
     private setupBrowser() {
@@ -6674,12 +6530,6 @@ class App {
             invoke("browser_new_tab", { url: null }).catch(e => this.log(this.t("log_browser_failed", [String(e)]), "error"));
         });
         listen("browser-tabs", (ev: any) => this.renderBrowserTabs(ev?.payload));
-        // The isolated Nexon login window opens/closes: show it as a tab while it lives.
-        listen("nexon-login", (ev: any) => {
-            const state = ev?.payload?.state;
-            if (state === "open") this.showNexonLoginTab();
-            else if (state === "closed") this.hideNexonLoginTab();
-        });
         // Userscripts panel.
         document.getElementById("btn-browser-scripts")?.addEventListener("click", () => {
             if (this.scriptsOpen) this.closeScriptsPanel(); else this.openScriptsPanel();
@@ -6699,7 +6549,8 @@ class App {
             const p = ev?.payload as { url?: string; finished?: boolean } | undefined;
             if (!p?.finished) return;
             const addrEl = document.getElementById("browser-address") as HTMLInputElement | null;
-            if (addrEl && p.url && document.activeElement !== addrEl) addrEl.value = p.url;
+            const shown = this.browserUrlIsBlank(p.url) ? "" : (p.url || "");
+            if (addrEl && document.activeElement !== addrEl && addrEl.value !== shown) addrEl.value = shown;
             if (p.url?.startsWith("https://shaggyze.website/") && Date.now() - this.lastSiteCheck > 3000) {
                 this.lastSiteCheck = Date.now();
                 setTimeout(() => this.refreshSiteAccount(), 1500);
@@ -6712,15 +6563,17 @@ class App {
         if (!strip || !p) return;
         strip.replaceChildren();
         for (const tab of p.tabs) {
+            const blank = this.browserUrlIsBlank(tab.url);
             let host = "";
-            try { host = new URL(tab.url).hostname; } catch { /* about:blank while loading */ }
+            if (!blank) { try { host = new URL(tab.url).hostname; } catch { /* loading */ } }
+            const label = blank ? this.t("browser_new_tab_title") : (tab.title || host || this.t("browser_new_tab_title"));
             const el = document.createElement("div");
             el.className = "browser-tab" + (tab.label === p.active ? " active" : "");
             el.setAttribute("role", "tab");
-            el.title = (tab.title ? tab.title + "\n" : "") + tab.url;
+            el.title = blank ? label : ((tab.title ? tab.title + " - " : "") + tab.url);
             const name = document.createElement("span");
             name.className = "browser-tab-title";
-            name.textContent = tab.title || host || this.t("browser_new_tab_title");
+            name.textContent = label;
             const close = document.createElement("button");
             close.className = "browser-tab-close";
             close.textContent = "×";
@@ -6739,7 +6592,13 @@ class App {
             strip.appendChild(el);
             if (tab.label === p.active) el.scrollIntoView({ block: "nearest", inline: "nearest" });
         }
-        this.renderNexonLoginTab();
+        // A blank New Tab has no address; wv.url() may not report about:blank while the
+        // page is still initialising, so clear the previous tab's URL from the strip's data.
+        const activeTab = p.tabs.find(t => t.label === p.active);
+        const addrEl = document.getElementById("browser-address") as HTMLInputElement | null;
+        if (addrEl && document.activeElement !== addrEl && activeTab && this.browserUrlIsBlank(activeTab.url)) {
+            addrEl.value = "";
+        }
         this.pollBrowser();
     }
 

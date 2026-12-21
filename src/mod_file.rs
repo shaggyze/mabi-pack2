@@ -192,14 +192,22 @@ pub struct InstallReport {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IntegrationSettings {
     /// Env var carrying the profile name to the companion/hook processes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_env: Option<String>,
     /// Env var carrying the 1-based launch slot (1..16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_env: Option<String>,
     /// Env var carrying the Client.exe PID (set after spawn; inherited by post-launch hooks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid_env: Option<String>,
+    /// Env var set to `1` while Launch All is running and cleared for single launches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_all_env: Option<String>,
     /// `%TEMP%` ready-flag file name pattern; `{pid}` is replaced by the Client PID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_flag: Option<String>,
     /// `%TEMP%` context file name pattern; `{pid}` is replaced by the Client PID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ctx_file: Option<String>,
 }
 
@@ -656,6 +664,32 @@ action = "delete"
     }
 
     #[test]
+    fn partial_integration_and_launch_all_env_roundtrip() {
+        let src = r#"
+[meta]
+name = "runtime_mod"
+version = "1.0"
+
+[integration]
+launch_all_env = "COMPANION_LAUNCH_ALL"
+ctx_file = "companion_ctx_{pid}.txt"
+"#;
+        let mut pkg = ModPackage::from_str(src).expect("parse");
+        let int = pkg.integration.as_ref().expect("integration block");
+        assert_eq!(int.launch_all_env.as_deref(), Some("COMPANION_LAUNCH_ALL"));
+        assert!(int.profile_env.is_none());
+        let text = pkg.to_toml().expect("serialize partial integration");
+        assert!(!text.contains("profile_env"), "absent keys must not be serialized");
+        let back = ModPackage::from_str(&text).expect("reparse");
+        assert_eq!(back.integration.as_ref().unwrap().launch_all_env.as_deref(), Some("COMPANION_LAUNCH_ALL"));
+        assert_eq!(back.integration.as_ref().unwrap().ctx_file.as_deref(), Some("companion_ctx_{pid}.txt"));
+        // Clearing the field must still serialize.
+        pkg.integration.as_mut().unwrap().launch_all_env = None;
+        let text = pkg.to_toml().expect("serialize without launch_all_env");
+        assert!(!text.contains("launch_all_env"));
+    }
+
+    #[test]
     fn engine_block_and_integration_survive_roundtrip() {
         let src = r#"
 [meta]
@@ -669,6 +703,7 @@ launch_all = true
 profile_env = "COMPANION_PROFILE_NAME"
 index_env = "COMPANION_CLIENT_INDEX"
 pid_env = "COMPANION_CLIENT_PID"
+launch_all_env = "COMPANION_LAUNCH_ALL"
 ready_flag = "companion_ready_{pid}.flag"
 ctx_file = "companion_ctx_{pid}.txt"
 
@@ -704,6 +739,7 @@ patch = "90 90"
         let text = pkg.to_toml().expect("serialize");
         let back = ModPackage::from_str(&text).expect("reparse");
         assert_eq!(back.integration.as_ref().unwrap().pid_env.as_deref(), Some("COMPANION_CLIENT_PID"));
+        assert_eq!(back.integration.as_ref().unwrap().launch_all_env.as_deref(), Some("COMPANION_LAUNCH_ALL"));
         assert_eq!(
             back.engine_flags(),
             vec![

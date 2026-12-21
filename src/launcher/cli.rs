@@ -7,6 +7,7 @@
 //   update [--profile N] [--game-path P] [--force-all|--verify] [--scan-only] [-j N] [--ignore PAT]...
 //   launch [--profile N] [--client P] [-u E --password-stdin] [--wait|--no-wait] [--version] [--manifest]
 //   import-kanan [--file PATH] [--list]                      Kanan profiles.dat → profiles (prompts for master password)
+//   wine-info [--json] [--client P]                          Show the detected Wine/Proton runner, prefix and helper
 //
 // The game folder defaults to --game-path/--client, then the profile's folder,
 // then an auto-detected install. `update` uses `patch::run_patcher` (branch-API
@@ -19,10 +20,10 @@ use anyhow::Result;
 use clap::{Arg, ArgAction, Command};
 use std::io::Write;
 
-use super::{auth, config, cookies, detect, launch, news, patch, profile};
+use super::{auth, config, cookies, detect, launch, news, patch, profile, wine_env};
 
-pub const NAMES: [&str; 8] =
-    ["login", "login-otp", "config", "check-update", "update", "launch", "import-cookies", "news"];
+pub const NAMES: [&str; 9] =
+    ["login", "login-otp", "config", "check-update", "update", "launch", "import-cookies", "news", "wine-info"];
 
 /// `--password-stdin`: read the account password from the first line of stdin.
 fn password_stdin_arg() -> Arg<'static> {
@@ -128,6 +129,10 @@ pub fn commands() -> Vec<Command<'static>> {
             Command::new("news")
                 .about("Print the Nexon Mabinogi news feed (title, url, date, image)")
                 .arg(product_id_arg()),
+            Command::new("wine-info")
+                .about("Show the detected Wine/Proton runner, prefix and helper used to launch the game on Linux (exit 1 when not ready)")
+                .arg(Arg::new("client").short('c').long("client").alias("game-path").value_name("PATH").help("Mabinogi folder or Client.exe used to infer the Wine/Proton prefix"))
+                .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("Print the detection result as JSON")),
     ]
 }
 
@@ -350,6 +355,23 @@ fn game_roots(sub: &clap::ArgMatches, p: Option<&profile::Profile>) -> Result<pa
     Ok(patch::GameRoots::resolve(path))
 }
 
+/// `wine-info`: report (or print as JSON) how the Linux launch hand-off will run.
+fn cmd_wine_info(sub: &clap::ArgMatches) -> Result<i32> {
+    let client = sub
+        .try_get_one::<String>("client")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .map(|p| patch::GameRoots::resolve(p.trim()).client_exe());
+    let setup = wine_env::detect(client.as_deref());
+    if sub.get_flag("json") {
+        println!("{}", serde_json::to_string_pretty(&setup)?);
+    } else {
+        print!("{}", wine_env::format_report(&setup));
+    }
+    Ok(if setup.ready { 0 } else { 1 })
+}
+
 fn cmd_config(sub: &clap::ArgMatches) -> Result<i32> {
     let mut cfg = config::Config::load()?;
     if let Some(m) = sub.subcommand_matches("ignore") {
@@ -378,6 +400,7 @@ fn run_launcher_cmd(name: &str, sub: &clap::ArgMatches) -> Result<i32> {
     let profile_name = sub.try_get_one::<String>("profile").ok().flatten();
 
     match name {
+        "wine-info" => cmd_wine_info(sub),
         "login" => {
             let password = password_arg(sub)?;
             let email = email_arg(sub, "email", password.is_some());
@@ -659,13 +682,19 @@ fn run_launcher_cmd_rest(name: &str, sub: &clap::ArgMatches, profile_name: Optio
             }
             let roots = game_roots(sub, Some(&p))?;
             let cfg = config::Config::load()?;
+            // Clear stale companion processes from an earlier session (only when no
+            // live Client.exe owns the game dir) before the hook starts a fresh monitor.
+            let cleared = launch::cleanup_stale_wine_state(&roots.client_exe());
+            if cleared > 0 {
+                log::info!("Cleared {} stale process(es) before launch", cleared);
+            }
             launch::spawn_hook(&cfg.hooks.before_launch, &p.name, &roots.install_root);
             // Fires as soon as Client.exe has spawned, not when the game exits.
             let on_started = |info: &launch::LaunchInfo, _: &auth::NexonSession| {
                 if info.patch_available {
                     println!("Note: a game patch is available (run `mabi-patcher update`).");
                 }
-                launch::spawn_hook(&cfg.hooks.after_launch, &p.name, &roots.install_root);
+                launch::spawn_hook_pid(&cfg.hooks.after_launch, &p.name, &roots.install_root, Some(info.pid));
             };
             let info = launch::launch_official_with(&mut s, &roots.client_exe(), wait, &on_started);
             let secs = info.as_ref().ok().and_then(|i| i.session_expires_in).or(s.refreshed_expires_in).unwrap_or(0);
@@ -680,18 +709,44 @@ fn run_launcher_cmd_rest(name: &str, sub: &clap::ArgMatches, profile_name: Optio
     }
 }
 
+#[cfg(windows)]
+fn hide_console_window() {
+    use winapi::um::wincon::GetConsoleWindow;
+    use winapi::um::winuser::{ShowWindow, SW_HIDE};
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if !hwnd.is_null() {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
 /// Windows side of the Linux→Wine hand-off: launch with the session from `file`,
 /// write the (possibly refreshed) session back to it and print the started marker
 /// for the Linux side. The Linux side owns and deletes the file.
 fn launch_from_session_file(sub: &clap::ArgMatches, file: &std::path::Path, wait: bool) -> Result<i32> {
+    // This entry point is the Wine-side helper: its console window would sit on top
+    // of the game/overlay under Wine, so hide it right away.
+    #[cfg(windows)]
+    hide_console_window();
     let mut s = launch::read_session_file(file)?;
     let client = sub.get_one::<String>("client")
         .ok_or_else(|| anyhow::anyhow!("--client is required with --session-file"))?;
+    // Under Wine the helper's stdout can end up on its Wine console rather than the
+    // Linux parent's pipe (notably under Proton), so also drop the started line in a
+    // marker file the Linux side polls (path is a Windows path, e.g. Z:\tmp\...).
+    let started_marker = std::env::var_os("MABI_PATCHER_STARTED_FILE").map(std::path::PathBuf::from);
     let on_started = |info: &launch::LaunchInfo, cur: &auth::NexonSession| {
         if let Err(e) = launch::write_session_file(file, cur) {
             eprintln!("Could not write the session back: {}", e);
         }
-        println!("{}", launch::started_line(info));
+        let line = launch::started_line(info);
+        if let Some(marker) = &started_marker {
+            if let Err(e) = std::fs::write(marker, format!("{}\n", line)) {
+                eprintln!("Could not write the started marker: {}", e);
+            }
+        }
+        println!("{}", line);
         let _ = std::io::stdout().flush();
     };
     let res = launch::launch_official_with(&mut s, &patch::GameRoots::resolve(client).client_exe(), wait, &on_started);
@@ -733,6 +788,8 @@ mod tests {
         parse(&["launch", "-u", "a@b.c", "-p", "pw", "-c", "/g", "--remember", "--version", "--wait"]);
         parse(&["launch", "--profile", "main", "--game-path", "/g", "--no-wait", "--manifest"]);
         parse(&["launch", "--session-file", "/tmp/s.json", "--client", "/g"]);
+        parse(&["wine-info", "--json", "--client", "/g"]);
+        parse(&["wine-info"]);
         parse(&["login", "-u", "a@b.c", "--password-stdin"]);
         parse(&["launch", "-u", "a@b.c", "--password-stdin", "--no-wait"]);
 

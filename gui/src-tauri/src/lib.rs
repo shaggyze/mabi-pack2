@@ -4,6 +4,7 @@ mod vfs_ops;
 mod site;
 mod userscripts;
 mod world_preview;
+mod window_state;
 
 use encoding_rs::{WINDOWS_1252, SHIFT_JIS, EUC_KR, BIG5};
 
@@ -971,7 +972,10 @@ fn set_start_with_windows(enabled: bool) -> Result<(), String> {
 /// the Nexon product id and the minimize-to-tray behaviour (+ tray icon visibility).
 fn apply_runtime_settings(app: &tauri::AppHandle, config: &Config) {
     mabi_pack2::launcher::auth::set_product_id(config.product_id);
-    MINIMIZE_TO_TRAY.store(config.minimize_to_tray, std::sync::atomic::Ordering::Relaxed);
+    // Minimize-to-tray relies on a visible tray icon; on Linux (GNOME without an
+    // AppIndicator extension) the icon never appears, so the window would be lost.
+    MINIMIZE_TO_TRAY.store(cfg!(windows) && config.minimize_to_tray, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         // A --minimized start lives in the tray until the window shows; hiding the
         // icon then would leave no way to open it.
@@ -3605,12 +3609,360 @@ fn get_app_exe_dir() -> String {
 
 
 
+// -- Main window geometry persistence -----------------------------------------
+
+/// The window state file lives next to config.json: in the exe folder in
+/// portable mode, otherwise in the app config dir (same lookup as the config).
+fn window_state_path(app: &tauri::AppHandle) -> PathBuf {
+    get_config_path(app).with_file_name("window_state.json")
+}
+
+const WINDOW_STATE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Last known normal (non-maximized) window rectangle plus the maximized flag.
+/// Moves/resizes while minimized or maximized never overwrite the normal rect,
+/// so a restored maximized window still un-maximizes to its previous size.
+struct WindowGeometryCache {
+    normal: Option<window_state::WindowState>,
+    maximized: bool,
+}
+
+struct WindowStateWriterInner {
+    next_seq: u64,
+    last_written_seq: u64,
+    /// Sequence number of the debounced capture waiting to run, if any.
+    pending: Option<u64>,
+    stop: bool,
+}
+
+/// Debounced writer for the window state file. One background thread waits for
+/// move/resize events to settle, then captures and writes the geometry; close,
+/// hide and exit flush synchronously and supersede any older queued write.
+struct WindowStateWriter {
+    path: PathBuf,
+    app: tauri::AppHandle,
+    inner: Mutex<WindowStateWriterInner>,
+    cv: std::sync::Condvar,
+}
+
+impl WindowStateWriter {
+    fn new(path: PathBuf, app: tauri::AppHandle) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            app,
+            inner: Mutex::new(WindowStateWriterInner {
+                next_seq: 0,
+                last_written_seq: 0,
+                pending: None,
+                stop: false,
+            }),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    fn spawn(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("window-state".into())
+            .spawn(move || this.run());
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, WindowStateWriterInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn schedule(&self) {
+        let mut guard = self.lock();
+        guard.next_seq += 1;
+        guard.pending = Some(guard.next_seq);
+        self.cv.notify_all();
+    }
+
+    fn flush_now(&self, state: window_state::WindowState) {
+        let seq = {
+            let mut guard = self.lock();
+            guard.next_seq += 1;
+            guard.pending = None;
+            guard.next_seq
+        };
+        self.write_if_newer(seq, &state);
+    }
+
+    fn stop(&self) {
+        let mut guard = self.lock();
+        guard.stop = true;
+        self.cv.notify_all();
+    }
+
+    fn write_if_newer(&self, seq: u64, state: &window_state::WindowState) {
+        let mut guard = self.lock();
+        if seq < guard.last_written_seq {
+            return;
+        }
+        guard.last_written_seq = seq;
+        if let Err(e) = window_state::write_atomic(&self.path, state) {
+            warn!("[GUI] Could not save window state to {}: {}", self.path.display(), e);
+        }
+    }
+
+    fn run(self: Arc<Self>) {
+        loop {
+            let seq = {
+                let mut guard = self.lock();
+                while guard.pending.is_none() && !guard.stop {
+                    guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                if guard.stop {
+                    return;
+                }
+                // A burst of move/resize events: every schedule() wakes the wait,
+                // so the debounce only expires once the events settle down.
+                while guard.pending.is_some() && !guard.stop {
+                    let (next, result) = self
+                        .cv
+                        .wait_timeout(guard, WINDOW_STATE_DEBOUNCE)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next;
+                    if result.timed_out() {
+                        break;
+                    }
+                }
+                if guard.stop {
+                    return;
+                }
+                match guard.pending.take() {
+                    Some(seq) => seq,
+                    None => continue,
+                }
+            };
+            // Capture only once the events have settled: on X11 the maximize
+            // transition can report the maximized frame a moment before
+            // is_maximized() flips, and capturing inside the event handler would
+            // then store the maximized frame as the normal rectangle.
+            let state = current_window_state(&self.app);
+            if let Some(state) = state {
+                self.write_if_newer(seq, &state);
+            }
+        }
+    }
+}
+
+struct WindowStateManager {
+    cache: Mutex<WindowGeometryCache>,
+    writer: Arc<WindowStateWriter>,
+}
+
+/// Monitors in physical pixels, primary first (so an unknown position centres
+/// there). The work area is preferred over the raw monitor rectangle so the
+/// window stays clear of taskbars and docks.
+fn window_monitor_areas(window: &tauri::Window) -> Vec<window_state::MonitorArea> {
+    let mut monitors: Vec<tauri::Monitor> = Vec::new();
+    if let Ok(Some(primary)) = window.primary_monitor() {
+        monitors.push(primary);
+    }
+    match window.available_monitors() {
+        Ok(all) => {
+            for monitor in all {
+                let known = monitors.iter().any(|p| {
+                    p.position().x == monitor.position().x
+                        && p.position().y == monitor.position().y
+                        && p.size().width == monitor.size().width
+                        && p.size().height == monitor.size().height
+                });
+                if !known {
+                    monitors.push(monitor);
+                }
+            }
+        }
+        Err(e) => debug!("[GUI] Could not list monitors: {}", e),
+    }
+    monitors
+        .into_iter()
+        .map(|monitor| {
+            let area = monitor.work_area();
+            let (x, y, width, height) = if area.size.width > 0 && area.size.height > 0 {
+                (area.position.x, area.position.y, area.size.width, area.size.height)
+            } else {
+                (
+                    monitor.position().x,
+                    monitor.position().y,
+                    monitor.size().width,
+                    monitor.size().height,
+                )
+            };
+            window_state::MonitorArea {
+                x,
+                y,
+                width,
+                height,
+                scale_factor: monitor.scale_factor(),
+            }
+        })
+        .collect()
+}
+
+/// Current normal (non-maximized) rectangle of a window. A Wayland position
+/// error just drops x/y; the size is still usable.
+fn capture_normal_geometry(window: &tauri::Window) -> Option<window_state::WindowState> {
+    let outer = window
+        .outer_size()
+        .unwrap_or_else(|_| tauri::PhysicalSize::new(0, 0));
+    let inner = window.inner_size().unwrap_or(outer);
+    let width = if inner.width > 0 { inner.width } else { outer.width };
+    let height = if inner.height > 0 { inner.height } else { outer.height };
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let outer_width = outer.width.max(width);
+    let outer_height = outer.height.max(height);
+    let position = window.outer_position().ok();
+    Some(window_state::WindowState {
+        version: window_state::SCHEMA_VERSION,
+        x: position.map(|p| p.x),
+        y: position.map(|p| p.y),
+        width,
+        height,
+        outer_width: Some(outer_width),
+        outer_height: Some(outer_height),
+        maximized: false,
+    })
+}
+
+/// Geometry to persist for the main window, updating the cache. While
+/// maximized or minimized the last normal rectangle is kept instead of the
+/// current frame (Windows reports odd coordinates for minimized windows).
+fn current_window_state(app: &tauri::AppHandle) -> Option<window_state::WindowState> {
+    let window = app.get_window("main")?;
+    let manager = app.try_state::<WindowStateManager>()?;
+    // Window getters can block on the main thread, so run them before taking the
+    // cache lock: the debounced writer thread calls this while the main thread
+    // may itself be flushing the state on close.
+    let minimized = window.is_minimized().unwrap_or(false);
+    // While minimized some platforms report not-maximized; the cached flag wins.
+    let maximized = if minimized {
+        false
+    } else {
+        window.is_maximized().unwrap_or(false)
+    };
+    let captured = if minimized || maximized {
+        None
+    } else {
+        capture_normal_geometry(&window)
+    };
+    let mut cache = manager.cache.lock().unwrap_or_else(|e| e.into_inner());
+    if minimized {
+        let normal = cache.normal?;
+        return Some(window_state::WindowState {
+            maximized: cache.maximized,
+            ..normal
+        });
+    }
+    if maximized {
+        cache.maximized = true;
+        let normal = cache.normal?;
+        return Some(window_state::WindowState {
+            maximized: true,
+            ..normal
+        });
+    }
+    let normal = captured?;
+    cache.normal = Some(normal);
+    cache.maximized = false;
+    Some(normal)
+}
+
+/// Queue a debounced save after a main-window move/resize. The geometry is
+/// captured when the debounce expires, not here, so the window manager has
+/// settled the window state before the normal rectangle is recorded.
+fn schedule_window_state_save(app: &tauri::AppHandle) {
+    if let Some(manager) = app.try_state::<WindowStateManager>() {
+        manager.writer.schedule();
+    }
+}
+
+/// Write the current (or last known) geometry immediately. `allow_capture` is
+/// false for the Destroyed event, where the window can no longer be queried.
+fn flush_window_state(app: &tauri::AppHandle, allow_capture: bool) {
+    let Some(manager) = app.try_state::<WindowStateManager>() else { return };
+    let state = if allow_capture {
+        current_window_state(app)
+    } else {
+        None
+    }
+    .or_else(|| {
+        let cache = manager.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.normal.map(|normal| window_state::WindowState {
+            maximized: cache.maximized,
+            ..normal
+        })
+    });
+    if let Some(state) = state {
+        manager.writer.flush_now(state);
+    }
+}
+
+/// Restore the saved main-window geometry before the page reveals the window.
+/// The saved rectangle is clamped to the monitors connected now; a missing,
+/// corrupt or partial state file simply keeps the first-run defaults from
+/// tauri.conf.json. Also starts the debounced writer.
+fn restore_main_window_state(app: &tauri::AppHandle) {
+    let Some(window) = app.get_window("main") else { return };
+    let path = window_state_path(app);
+    let monitors = window_monitor_areas(&window);
+    let saved = window_state::load(&path);
+    let mut cache = WindowGeometryCache {
+        normal: None,
+        maximized: false,
+    };
+    if let Some(saved) = saved {
+        let clamped = saved.clamp_to_monitors(&monitors);
+        if let (Some(x), Some(y)) = (clamped.x, clamped.y) {
+            if let Err(e) = window.set_position(tauri::PhysicalPosition::new(x, y)) {
+                debug!("[GUI] Could not restore window position: {}", e);
+            }
+        }
+        if let Err(e) = window.set_size(tauri::PhysicalSize::new(clamped.width, clamped.height)) {
+            debug!("[GUI] Could not restore window size: {}", e);
+        }
+        cache.normal = Some(window_state::WindowState {
+            maximized: false,
+            ..clamped
+        });
+        cache.maximized = clamped.maximized;
+        if clamped.maximized {
+            if let Err(e) = window.maximize() {
+                debug!("[GUI] Could not restore maximized window state: {}", e);
+                cache.maximized = false;
+            }
+        }
+        info!(
+            "[GUI] Restored window geometry: {}x{} at ({}, {}){}",
+            clamped.width,
+            clamped.height,
+            clamped.x.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+            clamped.y.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+            if clamped.maximized { " maximized" } else { "" }
+        );
+    } else {
+        // First run (or unreadable state): remember the configured default
+        // rectangle so maximizing before any move/resize still has a normal
+        // rectangle to return to on the next start.
+        cache.normal = capture_normal_geometry(&window);
+    }
+    let writer = WindowStateWriter::new(path, app.clone());
+    writer.spawn();
+    app.manage(WindowStateManager {
+        cache: Mutex::new(cache),
+        writer,
+    });
+}
+
 static MAIN_WINDOW_REVEALED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Shows the main window, which starts hidden (tauri.conf.json) so it first
 /// appears in the saved theme. A `--minimized` start stays in the tray, or shows
 /// minimized when there is no tray icon. Only the first call acts.
-/// ackground (#rrggbb, the theme's page color) fills the window until the
+/// Background (#rrggbb, the theme's page color) fills the window until the
 /// page paints, so no default color shows first.
 #[tauri::command]
 fn reveal_main_window(app: tauri::AppHandle, background: Option<String>) {
@@ -4417,41 +4769,24 @@ struct ModCapabilities {
     data_folder_mod_enabled: bool,
 }
 
-/// Path of the stashed custom nps64.dll backup. Older builds used a product-named suffix;
-/// that file is migrated on first use, with the legacy name assembled at runtime so this
-/// source never spells the companion's name.
+/// Path of the stashed custom nps64.dll backup.
 fn nps64_custom_backup_path(appdata: &std::path::Path) -> std::path::PathBuf {
-    let current = appdata.join("nps64.dll.custom");
-    if current.is_file() {
-        return current;
-    }
-    let legacy = appdata.join(format!("nps64.dll.{}", ["au", "ryn"].concat()));
-    if legacy.is_file() && std::fs::rename(&legacy, &current).is_ok() {
-        return current;
-    }
-    current
+    appdata.join("nps64.dll.custom")
 }
 
 fn read_nps64_version(path: &std::path::Path) -> Option<String> {
     use std::io::Read;
+    // Proxy builds embed a version marker ending in NPS64_VER=; match the suffix so
+    // current and older naming schemes are both read without hardcoding a producer name.
+    const MARKER: &[u8] = b"NPS64_VER=";
     let f = std::fs::File::open(path).ok()?;
     let mut buf = Vec::new();
     let _ = f.take(2 * 1024 * 1024).read_to_end(&mut buf);
-    // Current marker first; then the one older proxy builds emitted (assembled at runtime).
-    let mut prefixes: Vec<Vec<u8>> = vec![b"NPS64_PROXY_VER=".to_vec()];
-    prefixes.push(["AU", "RYN_NPS64_VER="].concat().into_bytes());
-    for prefix in prefixes {
-        let Some(pos) = buf.windows(prefix.len()).position(|w| w == prefix.as_slice()) else { continue };
-        let rest = &buf[pos + prefix.len()..];
-        let end = rest.iter().position(|&b| b == 0 || b == b'\r' || b == b'\n' || b == b'"' || b == b' ').unwrap_or(rest.len().min(32));
-        if let Ok(ver) = std::str::from_utf8(&rest[..end]) {
-            let ver = ver.trim();
-            if !ver.is_empty() {
-                return Some(ver.to_string());
-            }
-        }
-    }
-    None
+    let pos = buf.windows(MARKER.len()).position(|w| w == MARKER)?;
+    let rest = &buf[pos + MARKER.len()..];
+    let end = rest.iter().position(|&b| b == 0 || b == b'\r' || b == b'\n' || b == b'"' || b == b' ').unwrap_or(rest.len().min(32));
+    let ver = std::str::from_utf8(&rest[..end]).ok()?.trim();
+    if ver.is_empty() { None } else { Some(ver.to_string()) }
 }
 
 fn mod_enables_data_folder(text: &str) -> bool {
@@ -4665,14 +5000,33 @@ fn list_mod_files() -> Vec<ModInfo> {
 /// example `launch_all = true`). The GUI shows "Launch All" only while a mod asks for it;
 /// with mod files disabled the runtime patches are not applied, so the answer is false.
 #[tauri::command]
-fn mods_ui_feature(feature: String, mod_files_enabled: Option<bool>) -> bool {
+fn mods_ui_feature(app: tauri::AppHandle, feature: String, mod_files_enabled: Option<bool>, game_path: Option<String>) -> bool {
     if mod_files_enabled == Some(false) {
         return false;
     }
-    let dir = resolve_mods_dir();
-    mod_file::scan_mods(&dir).into_iter().any(|(_path, res)| match res {
-        Ok(pkg) => pkg.meta.enabled && pkg.ui_feature(&feature),
-        Err(_) => false,
+    // On Windows the exe lives in the game folder, so resolve_mods_dir() is the
+    // game's mods/ dir. On Linux the GUI exe lives under target/, where
+    // resolve_mods_dir() finds the repo's mods/ library instead — also check the
+    // configured game folder's mods/ (where an installed community .mod may
+    // declare [ui] launch_all) so capabilities like Launch All are detected there
+    // too. Read the
+    // path from the config here as well, so the answer does not depend on whether
+    // the frontend had loaded its config copy yet when it asked.
+    let cfg_game = get_config(app).patcher_game_path;
+    let mut dirs = vec![resolve_mods_dir()];
+    for g in [game_path, Some(cfg_game)].into_iter().flatten() {
+        let g = g.trim().to_string();
+        if g.is_empty() { continue; }
+        let gd = std::path::PathBuf::from(g).join("mods");
+        if gd.is_dir() && !dirs.contains(&gd) {
+            dirs.push(gd);
+        }
+    }
+    dirs.into_iter().any(|dir| {
+        mod_file::scan_mods(&dir).into_iter().any(|(_path, res)| match res {
+            Ok(pkg) => pkg.meta.enabled && pkg.ui_feature(&feature),
+            Err(_) => false,
+        })
     })
 }
 
@@ -5394,12 +5748,16 @@ const NEXON_LOGIN_PREFILL_JS: &str = r#"(function () {
   var email = __MABI_EMAIL__;
   if (!email) return;
   var tries = 0;
-  function fill() {
+  var emailDone = false;
+  var autoDone = false;
+  function fillEmail() {
     try {
       var el = document.querySelector(
         'input[type="email"], input#email, input[name="email"], input[name="Email"], input[autocomplete="username"], input#userId, input[name="userId"], input[type="text"]'
       );
-      if (!el || el.value) return false;
+      if (!el) return false;
+      if (el.value === email) return true;
+      if (el.value && el.value.trim() !== '' && el.value.trim().toLowerCase() !== email.toLowerCase() && emailDone) return true;
       if (el.focus) el.focus();
       el.value = email;
       el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -5410,11 +5768,48 @@ const NEXON_LOGIN_PREFILL_JS: &str = r#"(function () {
       return false;
     }
   }
+  function tickAutoLogin() {
+    try {
+      var boxes = document.querySelectorAll('input[type="checkbox"]');
+      for (var i = 0; i < boxes.length; i++) {
+        var b = boxes[i];
+        var txt = ((b.parentElement && b.parentElement.textContent) || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.id || '') + ' ' + (b.name || '');
+        if (/automatically|auto.?login|remember/i.test(txt)) {
+          if (!b.checked) {
+            try { b.click(); } catch (e) {}
+            if (!b.checked) {
+              b.checked = true;
+              b.dispatchEvent(new Event('input', { bubbles: true }));
+              b.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+          }
+          return b.checked;
+        }
+      }
+      // Custom checkbox: click the label carrying the text.
+      var all = document.querySelectorAll('label, span, div, p');
+      for (var j = 0; j < all.length; j++) {
+        var t = (all[j].textContent || '').trim();
+        if (t && t.length < 80 && /login automatically|automatically in the future/i.test(t)) {
+          if (all[j].click) all[j].click();
+          return true;
+        }
+      }
+      return false;
+    } catch (e) {
+      return false;
+    }
+  }
+  function step() {
+    if (!emailDone) emailDone = fillEmail();
+    if (!autoDone) autoDone = tickAutoLogin();
+    return emailDone && autoDone;
+  }
   function start() {
-    if (fill()) return;
+    if (step()) return;
     var id = setInterval(function () {
       tries += 1;
-      if (fill() || tries > 60) clearInterval(id);
+      if (step() || tries > 80) clearInterval(id);
     }, 250);
   }
   if (document.readyState === 'loading') {
@@ -5854,7 +6249,18 @@ fn cleanup_leftovers_blocking(client_dir: Option<String>) -> serde_json::Value {
         (killed, webviews, profiles, companion_temp)
     };
     #[cfg(not(windows))]
-    let (killed, webviews, profiles, companion_temp): (Vec<String>, usize, usize, usize) = (Vec::new(), 0, 0, 0);
+    let (killed, webviews, profiles, companion_temp): (Vec<String>, usize, usize, usize) = {
+        let mut killed = Vec::new();
+        if let Some(d) = client_dir.as_deref() {
+            let exe = std::path::Path::new(d).join("Client.exe");
+            let n = mabi_pack2::launcher::launch::cleanup_stale_wine_state(&exe);
+            if n > 0 {
+                killed.push(format!("{} stale Wine process(es)", n));
+            }
+        }
+        let companion_temp = sweep_companion_temp(client_dir.as_deref());
+        (killed, 0, 0, companion_temp)
+    };
     let pipe = mabi_pack2::launcher::launch::describe_pipe();
     log::info!(
         "[Launcher] Cleanup: activeSessionKept={} serversStopped={} leftoverPipeHoldersClosed={} leftoverBrowserProcesses={} staleLoginFolders={} companionTempFiles={}; {}",
@@ -5895,9 +6301,29 @@ fn resolve_game_dir(client_dir: &str) -> Option<std::path::PathBuf> {
 
 /// Basename of the program a hook command launches (first token, quotes stripped).
 fn hook_program_name(cmd: &str) -> Option<String> {
-    let first = cmd.trim().trim_matches('"').split_whitespace().next()?;
-    let name = first.rsplit(['\\', '/']).next().unwrap_or(first);
-    (!name.is_empty()).then(|| name.to_string())
+    // Hooks are often wrapped: "nohup $MABI_WINE /path/Companion.exe </dev/null ...".
+    // The wrapper is not the companion; pick the first token that looks like the
+    // program (a .exe, or the first plain token when none does) so the running check
+    // sees the real companion process.
+    let mut fallback: Option<String> = None;
+    for tok in cmd.trim().split_whitespace() {
+        let t = tok.trim_matches('"').trim_matches('\'');
+        if t.is_empty() || t.starts_with('-') || t.starts_with('<') || t.starts_with('>') || t.contains('=') || t.contains('$') {
+            continue;
+        }
+        if matches!(t, "nohup" | "env" | "setsid" | "sh" | "bash" | "cmd" | "cmd.exe" | "powershell" | "powershell.exe") {
+            continue;
+        }
+        let name = t.rsplit(['\\', '/']).next().unwrap_or(t);
+        if name.is_empty() { continue; }
+        if name.to_ascii_lowercase().ends_with(".exe") {
+            return Some(name.to_string());
+        }
+        if fallback.is_none() {
+            fallback = Some(name.to_string());
+        }
+    }
+    fallback
 }
 
 /// True when the program a hook command launches is already running. Shells are ignored (a
@@ -5931,46 +6357,51 @@ fn pid_pattern_parts(pattern: &str) -> (String, String) {
 }
 
 /// Delete `%TEMP%` entries matching a mod-declared `name_{pid}.ext` pattern (every PID).
-fn clear_temp_pattern(pattern: &str) -> usize {
+fn clear_temp_pattern(dirs: &[std::path::PathBuf], pattern: &str) -> usize {
     let (pre, post) = pid_pattern_parts(pattern);
     if pre.is_empty() && post.is_empty() { return 0; }
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return 0 };
     let mut removed = 0;
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if name.len() >= pre.len() + post.len() && name.starts_with(&pre) && name.ends_with(&post) && std::fs::remove_file(e.path()).is_ok() {
-            removed += 1;
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.len() >= pre.len() + post.len() && name.starts_with(&pre) && name.ends_with(&post) && std::fs::remove_file(e.path()).is_ok() {
+                removed += 1;
+            }
         }
     }
     removed
 }
 
 /// Delete `%TEMP%` entries matching a mod-declared pattern that are older than a day.
-fn clear_old_temp_pattern(pattern: &str) -> usize {
+fn clear_old_temp_pattern(dirs: &[std::path::PathBuf], pattern: &str) -> usize {
     let (pre, post) = pid_pattern_parts(pattern);
     if pre.is_empty() && post.is_empty() { return 0; }
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return 0 };
     let now = std::time::SystemTime::now();
     let mut removed = 0;
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if name.len() < pre.len() + post.len() || !name.starts_with(&pre) || !name.ends_with(&post) { continue; }
-        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok())
-            .is_some_and(|age| age > std::time::Duration::from_secs(24 * 60 * 60));
-        if old && std::fs::remove_file(e.path()).is_ok() { removed += 1; }
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.len() < pre.len() + post.len() || !name.starts_with(&pre) || !name.ends_with(&post) { continue; }
+            let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age > std::time::Duration::from_secs(24 * 60 * 60));
+            if old && std::fs::remove_file(e.path()).is_ok() { removed += 1; }
+        }
     }
     removed
 }
 
 /// Cleanup-button sweep for the companion's temp state: the ready flags the mod declares and
 /// its context files older than a day. Nothing is touched when no mod declares the integration.
-#[cfg(windows)]
+/// Off Windows the companion runs under Wine, so its temp dirs live in the game's prefix.
 fn sweep_companion_temp(client_dir: Option<&str>) -> usize {
     let Some(dir) = client_dir.and_then(resolve_game_dir) else { return 0 };
     let (int, _) = read_mod_integration(&dir);
+    let dirs = mabi_pack2::launcher::launch::companion_temp_dirs(Some(dir.as_path()));
     let mut n = 0;
-    if let Some(p) = int.ready_flag.as_deref().filter(|s| !s.trim().is_empty()) { n += clear_temp_pattern(p); }
-    if let Some(p) = int.ctx_file.as_deref().filter(|s| !s.trim().is_empty()) { n += clear_old_temp_pattern(p); }
+    if let Some(p) = int.ready_flag.as_deref().filter(|s| !s.trim().is_empty()) { n += clear_temp_pattern(&dirs, p); }
+    if let Some(p) = int.ctx_file.as_deref().filter(|s| !s.trim().is_empty()) { n += clear_old_temp_pattern(&dirs, p); }
     n
 }
 
@@ -5997,6 +6428,7 @@ fn read_mod_integration(game_dir: &Path) -> (mabi_pack2::mod_file::IntegrationSe
             out.profile_env = out.profile_env.or(int.profile_env);
             out.index_env = out.index_env.or(int.index_env);
             out.pid_env = out.pid_env.or(int.pid_env);
+            out.launch_all_env = out.launch_all_env.or(int.launch_all_env);
             out.ready_flag = out.ready_flag.or(int.ready_flag);
             out.ctx_file = out.ctx_file.or(int.ctx_file);
         }
@@ -6018,16 +6450,21 @@ fn monitor_wait_ready(pid: Option<u32>, timeout_secs: u64, hook_cmd: Option<Stri
         return serde_json::json!({ "ready": false, "monitor": false });
     };
     let hook_cmd = hook_cmd.unwrap_or_default();
-    if hook_cmd.trim().is_empty() || !hook_program_running(&hook_cmd) {
+    // An empty hook_cmd means "just wait for the ready flag" (Launch All uses this
+    // so it does not depend on how the hook process is named/detected).
+    if !hook_cmd.trim().is_empty() && !hook_program_running(&hook_cmd) {
         return serde_json::json!({ "ready": false, "monitor": false });
     }
     let Some(pid) = pid.filter(|p| *p != 0) else {
         return serde_json::json!({ "ready": false, "monitor": true });
     };
-    let flag = std::env::temp_dir().join(expand_pid_pattern(pattern, pid));
+    // Off Windows the companion runs under Wine and writes into the prefix's Windows
+    // temp dir, not the native temp dir. Check every game-prefix temp dir.
+    let dirs = mabi_pack2::launcher::launch::companion_temp_dirs(Some(dir.as_path()));
+    let flag = expand_pid_pattern(pattern, pid);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.clamp(1, 600));
     loop {
-        if flag.is_file() {
+        if dirs.iter().any(|d| d.join(&flag).is_file()) {
             return serde_json::json!({ "ready": true, "monitor": true });
         }
         if std::time::Instant::now() >= deadline {
@@ -6046,7 +6483,30 @@ fn launcher_client_windows() -> usize {
     }
     #[cfg(not(windows))]
     {
-        0
+        // Launch All uses this to sequence clients one at a time. There is no Win32
+        // EnumWindows here: count visible game windows through xdotool when X11 is
+        // reachable, and fall back to counting live Client.exe guests under Wine.
+        if let Ok(out) = std::process::Command::new("xdotool")
+            .args(["search", "--onlyvisible", "--name", "^Mabinogi"])
+            .output()
+        {
+            if out.status.success() {
+                let n = String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count();
+                if n > 0 { return n; }
+            }
+        }
+        let mut n = 0usize;
+        if let Ok(rd) = std::fs::read_dir("/proc") {
+            for e in rd.flatten() {
+                if let Ok(cmd) = std::fs::read(e.path().join("cmdline")) {
+                    let c = String::from_utf8_lossy(&cmd);
+                    if c.contains("Client.exe") && c.contains("appdata") && !c.contains("mabi-patcher") {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        n
     }
 }
 
@@ -6059,7 +6519,7 @@ fn launcher_wait_client_windows(count: usize, timeout_secs: u64) -> bool {
         #[cfg(windows)]
         let now = client_window_count();
         #[cfg(not(windows))]
-        let now = 0usize;
+        let now = launcher_client_windows();
         if now >= count {
             return true;
         }
@@ -6081,51 +6541,6 @@ fn nexon_pipe_status() -> Result<serde_json::Value, String> {
         PipeState::Locked => "locked",
     };
     Ok(serde_json::json!({ "state": state, "detail": describe_pipe() }))
-}
-
-/// Poll mabi-patcher's own WebView2 cookie store for a Nexon sign-in that happened in
-/// the in-app browser tab (the browser webview shares this app's WebView2 profile, so a
-/// normal login there leaves the NxLSession/AToken cookies this reads). Used by the
-/// in-app login flow: open Nexon's page in a browser tab, wait for this to return a
-/// session, then close the tab and switch back to the Launcher tab.
-#[tauri::command]
-async fn nexon_poll_browser_login(profile_id: Option<String>) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        use mabi_pack2::launcher::auth;
-        let dev = login_device_id(profile_id.as_deref(), "");
-        match auth::poll_tauri_webview_after_login(&dev) {
-            Ok(Some(session)) => {
-                let expires_in = session.refreshed_expires_in.unwrap_or(0);
-                log::info!(
-                    "[Launcher] In-app browser sign-in detected (tpa={}, expires_in={} s)",
-                    session.tpa,
-                    expires_in
-                );
-                Ok(serde_json::json!({ "session": session, "expiresIn": expires_in }))
-            }
-            Ok(None) => Ok(serde_json::json!({ "session": null })),
-            Err(e) => Err(e.to_string()),
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// Bring the open Nexon login window back to the front (the Browser tab's
-/// "Nexon Login" entry uses this). No window open is not an error.
-#[tauri::command]
-fn nexon_login_focus(app: tauri::AppHandle) -> Result<(), String> {
-    match app.get_webview_window("nexon_login") {
-        Some(window) => {
-            let _ = window.show();
-            let _ = window.unminimize();
-            window.set_focus().map_err(|e| e.to_string())
-        }
-        None => {
-            log::info!("[Launcher] nexon_login_focus: no login window is open");
-            Ok(())
-        }
-    }
 }
 
 #[tauri::command]
@@ -6183,24 +6598,16 @@ async fn nexon_login_webview(
     };
 
     // The per-login WebView2 data directory holds a copy of the login cookies, so
-    // it must not outlive the command. Dropping this also tells the GUI (the
-    // browser tab strip) that the login window is gone, whichever way we return.
+    // it must not outlive the command, whichever way we return.
     struct LoginDataDir {
-        app: tauri::AppHandle,
         dir: std::path::PathBuf,
-        opened: bool,
     }
     impl Drop for LoginDataDir {
         fn drop(&mut self) {
-            let app = self.app.clone();
             let dir = self.dir.clone();
-            let opened = self.opened;
             // Removing the directory can need a few retries while WebView2 lets
             // go of its files; never block the async runtime for that.
             std::thread::spawn(move || {
-                if opened {
-                    let _ = app.emit("nexon-login", serde_json::json!({ "state": "closed" }));
-                }
                 for attempt in 0..10 {
                     match std::fs::remove_dir_all(&dir) {
                         Ok(()) => return,
@@ -6220,10 +6627,8 @@ async fn nexon_login_webview(
             });
         }
     }
-    let mut login_data_dir = LoginDataDir {
-        app: app.clone(),
+    let _login_data_dir = LoginDataDir {
         dir: profile_data_dir.clone(),
-        opened: false,
     };
 
     fn open_in_external_browser(app: &tauri::AppHandle, url: &str) {
@@ -6270,13 +6675,10 @@ async fn nexon_login_webview(
         .build()
         .map_err(|e| e.to_string())?;
 
-    login_data_dir.opened = true;
-    // A separate window can open behind the launcher: raise and focus it, then tell the
-    // UI (which switches to the Browser tab and shows the "Nexon Login" pseudo-tab).
+    // A separate window can open behind the launcher: raise and focus it.
     let _ = window.show();
     let _ = window.unminimize();
     let _ = window.set_focus();
-    let _ = app.emit("nexon-login", serde_json::json!({ "state": "open" }));
     log::info!(
         "[Launcher] Nexon login window opened{}",
         if email.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() { " (email prefilled)" } else { "" }
@@ -6946,6 +7348,17 @@ fn show_main_window(app: &tauri::AppHandle) {
 #[tauri::command]
 fn hide_to_tray(app: tauri::AppHandle) {
     let Some(w) = app.get_window("main") else { return };
+    // Remember where the window was before hiding it to the tray.
+    flush_window_state(&app, true);
+    // On Linux the tray icon needs an AppIndicator host (GNOME does not ship one by
+    // default), so hiding would leave the window unreachable. Leave the launcher
+    // window visible behind the game instead; the user can alt-tab back to it.
+    #[cfg(not(windows))]
+    {
+        let _ = w;
+        return;
+    }
+    #[cfg(windows)]
     match app.tray_by_id(TRAY_ID) {
         Some(tray) if tray.set_visible(true).is_ok() => {
             HIDDEN_TO_TRAY.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -7247,6 +7660,9 @@ async fn launcher_launch(
     // 1-based Launch All slot for the companion's window/overlay context (1..16).
     slot_index: Option<u32>,
 
+    // True for a Launch All batch launch, false/absent for a single launch.
+    launch_all: Option<bool>,
+
 ) -> Result<serde_json::Value, serde_json::Value> {
     // launch_official does blocking HTTP and waits up to ~63 s on the SDK pipe,
     // and the hooks run synchronously: keep all of it off the async runtime.
@@ -7392,6 +7808,13 @@ async fn launcher_launch(
                 }
             }
         }
+        let launch_all_mode = launch_all.unwrap_or(false);
+        // A Launch All-aware mod (one that declares launch_all_env) runs one
+        // companion/hook worker per client, each told its slot and launch-all
+        // context by the environment. For those, a Launch All batch must start
+        // the pre-launch hook even when the hook program is already running; a
+        // single launch, or a mod without launch_all_env, keeps the old skip.
+        let per_client_hook = launch_all_mode && integration.launch_all_env.is_some();
         let client_index = slot_index.unwrap_or(1).clamp(1, 16);
         let mut ctx_names: Vec<String> = Vec::new();
         let mut ctx_pid_env: Option<String> = None;
@@ -7410,9 +7833,21 @@ async fn launcher_launch(
             ctx_names.push(k.clone());
             ctx_pid_env = Some(k);
         }
+        // Launch All context: set to 1 during a Launch All batch, cleared for a single
+        // launch so a previous batch's value can never leak into it. The name is always
+        // registered with the guard so it is removed again when this launch returns.
+        if let Some(k) = integration.launch_all_env.as_deref().and_then(usable_env_name) {
+            if launch_all_mode {
+                std::env::set_var(&k, "1");
+            } else {
+                std::env::remove_var(&k);
+            }
+            ctx_names.push(k);
+        }
         // Ready flags the companion never deletes: clear stale ones before spawning so the ready
         // wait can only be satisfied by this launch (a reused PID cannot fake it).
-        let stale_flags = integration.ready_flag.as_deref().map(clear_temp_pattern).unwrap_or(0);
+        let temp_dirs = mabi_pack2::launcher::launch::companion_temp_dirs(Some(dir));
+        let stale_flags = integration.ready_flag.as_deref().map(|p| clear_temp_pattern(&temp_dirs, p)).unwrap_or(0);
         if stale_flags > 0 {
             log::info!("[Launcher] Cleared {} stale ready flag(s) before the launch", stale_flags);
         }
@@ -7420,15 +7855,32 @@ async fn launcher_launch(
 
         // One resident monitor serves every client and discovers new clients itself; starting
         // the hook again for a second profile only makes the new copy exit with "already
-        // running" (which looked like a hook failure). Skip it while that program is running.
+        // running" (which looked like a hook failure). Skip it while that program is running,
+        // except for a Launch All-aware mod, whose per-client worker is needed for every slot.
         let hook_already_running = |cmd: &str| hook_program_running(cmd);
+
+        // Clear stale companion processes from an earlier session (only when no live
+        // Client.exe owns the game dir) before the pre-launch hook starts a fresh monitor.
+        let cleared = launcher_mod::cleanup_stale_wine_state(&dir.join("Client.exe"));
+        if cleared > 0 {
+            log::info!("[Launcher] Cleared {} stale process(es) before the launch", cleared);
+        }
 
         // Run pre-launch hook
         if let Some(ref cmd) = pre_launch_cmd.as_ref().filter(|s| !s.trim().is_empty()) {
-            if hook_already_running(cmd) {
+            let already_running = hook_already_running(cmd);
+            if already_running && !per_client_hook {
                 log::info!("[Launcher] Hook program already running; not starting the pre-launch hook again");
             } else {
-                launcher_mod::run_hook(cmd, dir, profile_name.as_deref().unwrap_or("")).map_err(|e| format!("Pre-launch hook failed: {}", e))?;
+                if already_running {
+                    log::info!(
+                        "[Launcher] Launch All: starting a per-profile hook for slot {} even though the hook program is already running",
+                        client_index
+                    );
+                }
+                log::info!("[UI] [Launcher] Pre-launch: {}", cmd);
+                // Run in background (don't wait)
+                launcher_mod::spawn_hook(cmd, profile_name.as_deref().unwrap_or(""), dir);
             }
         }
 
@@ -7555,9 +8007,10 @@ async fn launcher_launch(
 
         };
 
-        // The launched PID is only known now: hand it to the post-launch hook (its env is
-        // inherited from ours at spawn time). Ready flags were already cleared before spawn,
-        // so a flag written while the launch was still finishing is left intact for the wait.
+        // The launched PID is only known now: hand it to the post-launch hook both
+        // through the mod-declared env name and explicitly, so %PID% works for any
+        // pid_env name (spawn_hook_pid fallback only knows two hard-coded names).
+        let post_pid = result.get("pid").and_then(|v| v.as_u64()).map(|p| p as u32);
         if let (Some(pid), Some(env_name)) = (
             result.get("pid").and_then(|v| v.as_u64()),
             ctx_pid_env.as_deref(),
@@ -7579,9 +8032,9 @@ async fn launcher_launch(
             if hook_already_running(cmd) {
                 log::info!("[Launcher] Hook program already running; not starting the post-launch hook again");
             } else {
-                launcher_mod::run_hook(cmd, dir, profile_name.as_deref().unwrap_or("")).map_err(|e| {
-                    session_err(format!("Post-launch hook failed: {}", e), &token_before, launched_session.as_ref(), profile_id.as_deref())
-                })?;
+                log::info!("[UI] [Launcher] Post-launch: {}", cmd);
+                // Run in background (don't wait)
+                launcher_mod::spawn_hook_pid(cmd, profile_name.as_deref().unwrap_or(""), dir, post_pid);
             }
         }
 
@@ -8046,8 +8499,10 @@ fn get_mabi_version_local() -> Option<serde_json::Value> {
 #[tauri::command]
 fn get_default_client_dir() -> String {
     use mabi_pack2::launcher::paths::normalize_path;
-    if let Some(dir) = mabi_pack2::launcher::detect::find_game_exe()
-        .and_then(|exe| exe.parent().map(|d| d.to_string_lossy().to_string()))
+    // Real install first; then the installer's MABI_GAME_PATH folder (fresh Linux
+    // setup where Client.exe has not been downloaded yet).
+    if let Some(dir) = mabi_pack2::launcher::detect::default_game_dir()
+        .map(|d| d.to_string_lossy().to_string())
     {
         let dir = normalize_path(&dir);
         if !dir.trim().is_empty() {
@@ -9991,6 +10446,10 @@ pub fn run() {
 
             cleanup_old_app_exe();
 
+            // Restore the saved main-window position/size (clamped to the monitors
+            // connected now) before the page reveals the window.
+            restore_main_window_state(&handle);
+
             // Close WebView2 login pages and profile folders an earlier crash/restart left
             // behind (they keep the auth tray alive and are hard to close by hand).
             std::thread::spawn(|| {
@@ -10017,8 +10476,11 @@ pub fn run() {
 
             mabi_pack2::launcher::auth::set_product_id(config.product_id);
 
-            MINIMIZE_TO_TRAY.store(config.minimize_to_tray, std::sync::atomic::Ordering::Relaxed);
+            MINIMIZE_TO_TRAY.store(cfg!(windows) && config.minimize_to_tray, std::sync::atomic::Ordering::Relaxed);
 
+            // Tray icon is Windows-only for now: on Linux it only shows with a desktop
+            // AppIndicator host, and GNOME without one would hide the window for good.
+            #[cfg(windows)]
             if let Err(e) = setup_tray(app) {
                 log::warn!("[GUI] Tray icon unavailable: {}", e);
             }
@@ -10035,6 +10497,7 @@ pub fn run() {
             // or minimized when there is no tray icon to restore the window from.
             let args: Vec<String> = std::env::args().skip(1).collect();
             // The window itself starts hidden; reveal_main_window keeps it in the tray.
+            #[cfg(windows)]
             if mabi_pack2::launcher::autostart::wants_minimized(&args) {
                 if let Some(tray) = app.tray_by_id(TRAY_ID) {
                     let _ = tray.set_visible(true);
@@ -10094,6 +10557,22 @@ pub fn run() {
         })
 
         .on_window_event(|window, event| {
+            // Persist the main window's geometry: debounce move/resize, and flush
+            // on close/destroy (tray hide prevents close, so it is saved there too).
+            if window.label() == "main" {
+                match event {
+                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                        schedule_window_state_save(window.app_handle());
+                    }
+                    tauri::WindowEvent::CloseRequested { .. } => {
+                        flush_window_state(window.app_handle(), true);
+                    }
+                    tauri::WindowEvent::Destroyed => {
+                        flush_window_state(window.app_handle(), false);
+                    }
+                    _ => {}
+                }
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let tray_ok = window.app_handle().tray_by_id(TRAY_ID).is_some();
                 if window.label() == "main" && tray_ok && MINIMIZE_TO_TRAY.load(std::sync::atomic::Ordering::Relaxed) {
@@ -10127,7 +10606,7 @@ pub fn run() {
 
             preview_loose_file, get_entry_bytes, read_loose_bytes, find_loose_texture,
 
-            get_mods_dir, detect_mod_capabilities, toggle_nps64_proxy, list_mod_files, load_mod_file, set_mod_item_enabled, set_mod_enabled, sync_runtime_mod_patches, get_mod_template, get_api_port, api_start, api_stop, nexon_login_webview, nexon_login_focus, nexon_poll_browser_login, nexon_launcher_open, nexon_pipe_release, cleanup_leftovers, monitor_wait_ready, mods_ui_feature, launcher_client_windows, launcher_wait_client_windows, clear_nexon_login,
+            get_mods_dir, detect_mod_capabilities, toggle_nps64_proxy, list_mod_files, load_mod_file, set_mod_item_enabled, set_mod_enabled, sync_runtime_mod_patches, get_mod_template, get_api_port, api_start, api_stop, nexon_login_webview, nexon_launcher_open, nexon_pipe_release, cleanup_leftovers, monitor_wait_ready, mods_ui_feature, launcher_client_windows, launcher_wait_client_windows, clear_nexon_login,
 
             validate_hook, nexon_pipe_status,
 
@@ -10135,7 +10614,7 @@ pub fn run() {
             read_uotiara_install, set_uotiara_mods_installed,
             site::site_account, site::site_login, site::site_logout, site::site_get_selections, site::site_put_selections, site::site_upload_mod,
             site::browser_show, site::browser_set_bounds, site::browser_hide, site::browser_navigate, site::browser_action,
-            site::browser_eval, site::browser_state, site::browser_set_theme, site::browser_tabs, site::browser_new_tab, site::browser_switch_tab, site::browser_close_tab, site::browser_reset_home,
+            site::browser_state, site::browser_set_theme, site::browser_tabs, site::browser_new_tab, site::browser_switch_tab, site::browser_close_tab,
             userscripts::userscripts_list, userscripts::userscripts_set_enabled, userscripts::userscripts_run_menu, userscripts::userscripts_import, userscripts::userscripts_dir,
 
             launcher_import_session, launcher_login, launcher_autologin, launcher_get_passport,
@@ -10183,8 +10662,12 @@ pub fn run() {
 
         .expect("error while running tauri application")
 
-        .run(|_app, event| {
+        .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                flush_window_state(app, true);
+                if let Some(manager) = app.try_state::<WindowStateManager>() {
+                    manager.writer.stop();
+                }
                 vfs_ops::remove_own_dragout_dir();
             }
         });

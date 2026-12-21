@@ -211,9 +211,11 @@ shared by the CLI and the GUI exe (see
 `--game-path`/`--client`, then the profile's saved folder, then an
 auto-detected install (`src/launcher/detect.rs`: the Nexon Launcher's
 `appconfig.json`, Windows uninstall entries, common install folders on every
-drive, and on Linux the same folders inside Wine prefixes, Lutris, Bottles
-and Steam/Proton `compatdata`). The path may be the install folder,
-`appdata`, `patchdata` or `Client.exe` itself.
+drive, and on Linux the same folders inside Wine prefixes, Lutris, Bottles,
+Steam/Proton `compatdata` and the mabi-patcher install prefix). On a fresh
+Linux install where Client.exe has not been downloaded yet, the installer's
+`MABI_GAME_PATH` (see `wine-info`) supplies the GUI's default game folder. The path
+may be the install folder, `appdata`, `patchdata` or `Client.exe` itself.
 
 **Profile.** `--profile NAME` matches a profile by name, id or email (case
 does not matter). Without it, the active profile is used, else the first one.
@@ -404,6 +406,40 @@ If Nexon reports that a patch is available, the command prints
 `Note: a game patch is available (run 'mabi-patcher update').` On success it
 prints `Launched <exe> (pid N).`
 
+### `wine-info`
+
+Show how the Linux launch hand-off will run the game: the detected Wine/Proton
+runner, prefix, Proton compat data, Windows helper and the installer env file.
+Nothing is started and no prefix is modified. Exit code 0 when ready, 1 when a
+runner or helper is missing.
+
+```
+mabi-patcher wine-info [--json] [-c PATH]
+```
+
+| Option | Description |
+|---|---|
+| `--json` | Print the detection result as JSON (same fields as the text report). |
+| `-c`, `--client PATH` | Game folder or `Client.exe`; used to infer the Wine/Proton prefix from `.../drive_c/...`. |
+
+Detection order (see [LAUNCH.md](LAUNCH.md#linux-steam-deck-and-wine)):
+
+1. Process environment: `MABI_WINE` / `WINE`, `MABI_WINE_KIND`,
+   `WINEPREFIX`, `STEAM_COMPAT_DATA_PATH`, `STEAM_COMPAT_CLIENT_INSTALL_PATH`,
+   `MABI_WINE_EXE`, `MABI_GAME_PATH`, `MABI_PROTON_DIR`.
+2. The installer-written `wine.env`
+   (`${XDG_CONFIG_HOME:-~/.config}/mabi-patcher/wine.env`, override
+   `MABI_WINE_ENV_FILE`).
+3. Auto-detection: Proton (GE-Proton/custom first, then Steam Proton), system
+   `wine`/`wine64`, and `mabi-patcher.exe` next to the binary or in
+   `~/.local/share/mabi-patcher`. Proton is preferred when the game already
+   lives in a Proton prefix, otherwise system Wine; Proton is used when Wine is
+   not installed.
+
+A runner pointing at a Proton `proton` script is invoked as
+`<proton> run <helper> launch ...`; a wrapper such as `proton-wine` is invoked
+directly. `MABI_WINE_KIND=proton|wine` settles ambiguous names.
+
 ### `import-cookies`
 
 Import a Nexon session from a web browser you are already logged in with.
@@ -466,9 +502,15 @@ mabi-patcher news [--product-id N]
 | `MABI_EMAIL` | `login`, `login-otp`, `launch` | Account email when `-u` is not given. For `login` and `launch` it is only used when a password is also available. |
 | `MABI_PASSWORD` | `login`, `launch` | Account password when `--password-stdin` is not given. |
 | `MABI_KANAN_PASSWORD` | `import-kanan` | Kanan master password (skips the prompt). |
-| `MABI_WINE` / `WINE` | `launch` on Linux | Wine runner (for example `wine64`, a Proton `wine` binary or a script). Default `wine`. |
-| `MABI_WINE_EXE` | `launch` on Linux | Path to the Windows `mabi-patcher.exe`. Default: next to the Linux binary. |
-| `WINEPREFIX` | `launch` and auto-detect on Linux | The game's Wine prefix. |
+| `MABI_WINE` / `WINE` | `launch`, hooks, `wine-info` on Linux | Runner: a Wine binary or wrapper (`wine64`, `proton-wine`), or a Proton `proton` script (invoked with `run`). Overrides `wine.env` and auto-detection; when set, runner-related `wine.env` keys (kind, prefix, compat) are ignored. |
+| `MABI_WINE_KIND` | same | `proton` or `wine` when the runner name is ambiguous. |
+| `MABI_WINE_EXE` | `launch` on Linux | Path to the Windows `mabi-patcher.exe` helper. Default: next to the Linux binary, then the install folder. An explicit path that does not exist is reported, not replaced. |
+| `WINEPREFIX` | `launch` and auto-detect on Linux | The game's Wine prefix. Without it, `launch` uses the prefix that contains `Client.exe`, else `~/.wine`. |
+| `STEAM_COMPAT_DATA_PATH` | `launch` on Linux | Proton compat data directory (`<prefix>` = `<dir>/pfx`); passed to the Proton runner. |
+| `STEAM_COMPAT_CLIENT_INSTALL_PATH` | `launch` on Linux | Steam root Proton expects (default: first of `~/.steam/root`, `~/.steam/steam`, `~/.local/share/Steam` that exists). |
+| `MABI_PROTON_DIR` | `wine-info`, auto-detect | A Proton directory containing `proton`; preferred over discovered installs. |
+| `MABI_WINE_ENV_FILE` | `launch`, `wine-info`, hooks | Path to the installer's env file (default `${XDG_CONFIG_HOME:-~/.config}/mabi-patcher/wine.env`). Values in it lose to process environment variables. |
+| `MABI_GAME_PATH` | auto-detect on Linux | Default game `appdata` folder when no install is found yet (the Linux installer writes it into `wine.env`). |
 | `MABI_API_TOKEN` | `serve` | Bearer token required for a non-loopback bind. |
 | `MABI_WEBUI_DIR` | `serve` | Folder holding the built web UI. |
 

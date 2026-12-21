@@ -12,6 +12,7 @@ pub mod news;
 pub mod patch;
 pub mod paths;
 pub mod profile;
+pub mod wine_env;
 pub mod signature;
 
 pub use auth::{AuthError, LoginResult, NexonSession};

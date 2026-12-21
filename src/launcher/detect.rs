@@ -19,11 +19,30 @@ const INSTALL_DIRS: [&str; 7] = [
     "Program Files (x86)/Mabinogi",
 ];
 
-/// Path to Client.exe of the first install found.
+/// Path to Client.exe of the first install found. Always an existing file.
 pub fn find_game_exe() -> Option<PathBuf> {
     from_nexon_config()
         .or_else(from_uninstall)
         .or_else(|| roots().iter().find_map(|r| INSTALL_DIRS.iter().find_map(|d| exe_in_dir(&r.join(d)))))
+}
+
+/// Default game folder for the GUI: a real install's folder when one exists,
+/// else the installer's MABI_GAME_PATH folder (which may exist before Client.exe
+/// has been downloaded, so the patcher/launcher default to it on a fresh install).
+/// Not an installed game: find_game_exe stays strictly existing-file only.
+pub fn default_game_dir() -> Option<PathBuf> {
+    if let Some(exe) = find_game_exe() {
+        return exe.parent().map(Path::to_path_buf);
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(dir) = crate::launcher::wine_env::game_path_hint() {
+            if dir.is_dir() {
+                return Some(crate::launcher::patch::GameRoots::resolve(&dir).appdata);
+            }
+        }
+    }
+    None
 }
 
 /// Every distinct Mabinogi install found (Nexon config, uninstall entries and the
@@ -108,6 +127,11 @@ fn roots() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(prefix) = std::env::var_os("WINEPREFIX") {
         out.push(PathBuf::from(prefix).join("drive_c"));
+    }
+    // Installer/auto-detected prefixes: wine.env, dedicated ~/.local/share/mabi-patcher
+    // prefixes, and the common Proton compat dirs.
+    for p in crate::launcher::wine_env::configured_prefixes() {
+        out.push(p.join("drive_c"));
     }
     let mut add = |parent: PathBuf, name_prefix: &str, inner: &str| {
         if let Ok(entries) = std::fs::read_dir(&parent) {

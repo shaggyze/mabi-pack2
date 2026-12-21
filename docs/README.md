@@ -24,6 +24,7 @@ names the files it was taken from.
 | [SESSION.md](SESSION.md) | Profiles, where sessions are stored (Windows Credential Manager or `profiles.json`), the shared hooks and ignore list, GUI settings, and how expiry works. |
 | [NXL_PATCHER.md](NXL_PATCHER.md) | The NXL manifest, update, repair (verify), force and scan-only modes, choosing files, several installs, pause and resume, and parallel downloads. |
 | [LAUNCH.md](LAUNCH.md) | Launching the game: passport, the `nexon_client.exe` stub, the nxl3p shim, the SDK pipe, and Wine on Linux. |
+| [README_LINUX_WINE.md](README_LINUX_WINE.md) | Installing, building and running on Linux with Wine/Proton: installer, `wine-info`, auto-detection, companion mod hooks and generic examples. |
 | [PACK_FORMAT.md](PACK_FORMAT.md) | The `.it` archive format, salts, Snow2 encryption, legacy `.pack`, and how extract and pack work. |
 | [GUI.md](GUI.md) | The desktop app: tabs (Dashboard, Extract, Pack, List, Differ, Jobs, Mods, Patcher, Features, Launcher, Settings), the preview pane, the 3D viewer (PMG, DDS, navmesh, effects), item lookup, the region map and 3D world, List-tab archive editing, the Mods tab with the website catalogue, and settings. |
 | [MCP.md](MCP.md) | The built-in MCP server (`mabi-patcher mcp`) and its tools. |
