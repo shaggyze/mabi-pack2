@@ -5197,6 +5197,28 @@ fn set_mod_enabled(file: String, enabled: bool) -> Result<(), String> {
 }
 
 /// Rebuild `runtime_patches.json` from enabled `.mod` files (or clear it when `/mods/*.mod` is off).
+/// Enable or disable many .mod files in one call (Mods tab group switches).
+/// Only files whose enabled flag actually changes are rewritten; returns the count.
+#[tauri::command]
+fn set_mods_enabled(files: Vec<String>, enabled: bool) -> Result<usize, String> {
+    let dir = resolve_mods_dir();
+    let mut changed = 0usize;
+    for file in files {
+        if file.contains('/') || file.contains('\\') || file.contains("..") {
+            return Err("invalid mod file name".to_string());
+        }
+        let path = dir.join(&file);
+        let mut pkg = mabi_pack2::mod_file::ModPackage::load(&path).map_err(|e| format!("{}: {}", file, e))?;
+        if pkg.meta.enabled != enabled {
+            pkg.meta.enabled = enabled;
+            let toml = pkg.to_toml().map_err(|e| e.to_string())?;
+            std::fs::write(&path, toml).map_err(|e| e.to_string())?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
 #[tauri::command]
 fn sync_runtime_mod_patches(mod_files_enabled: bool) -> Result<usize, String> {
     let data_dir = mabi_pack2::launcher::profile::data_dir();
@@ -10736,7 +10758,7 @@ pub fn run() {
 
             preview_loose_file, get_entry_bytes, read_loose_bytes, find_loose_texture,
 
-            get_mods_dir, detect_mod_capabilities, toggle_nps64_proxy, list_mod_files, load_mod_file, set_mod_item_enabled, set_mod_enabled, sync_runtime_mod_patches, get_mod_template, get_api_port, api_start, api_stop, nexon_login_webview, nexon_launcher_open, nexon_pipe_release, cleanup_leftovers, monitor_wait_ready, mods_ui_feature, launcher_client_windows, launcher_wait_client_windows, clear_nexon_login,
+            get_mods_dir, detect_mod_capabilities, toggle_nps64_proxy, list_mod_files, load_mod_file, set_mod_item_enabled, set_mod_enabled, set_mods_enabled, sync_runtime_mod_patches, get_mod_template, get_api_port, api_start, api_stop, nexon_login_webview, nexon_launcher_open, nexon_pipe_release, cleanup_leftovers, monitor_wait_ready, mods_ui_feature, launcher_client_windows, launcher_wait_client_windows, clear_nexon_login,
 
             validate_hook, nexon_pipe_status,
 
