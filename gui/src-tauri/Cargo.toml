@@ -16,7 +16,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 # 2.13+ pulls tao 0.38+, which fixes dead Wayland CSD titlebar buttons (tao #1299 / tauri #15460).
 tauri = { version = "2.13", features = ["tray-icon", "unstable"] }
-tauri-plugin-opener = "2"
+tauri-plugin-opener = "2.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 mabi_pack2 = { package = "mabi-pack2-core", path = "../.." }
@@ -29,8 +29,8 @@ image_dds = "0.7"
 clap = "~3.2.25"
 walkdir = "2"
 tauri-plugin-dialog = "2.9"
-tauri-plugin-fs = "2"
-tauri-plugin-shell = "2"
+tauri-plugin-fs = "2.8"
+tauri-plugin-shell = "2.6"
 base64 = "0.22"
 flate2 = "1"
 rayon = "1"
