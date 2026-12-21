@@ -185,10 +185,12 @@ cd mabi-pack2
 build.bat
 ```
 
-`build.bat` installs the frontend packages, runs `npm run tauri build` and copies the results to the repository root:
+`build.bat` installs the frontend packages, runs `npm run tauri build` (MSVC on Windows) and copies `mabi-patcher.exe` to the repository root:
 
 - `mabi-patcher.exe`: the desktop app. Run it with a command to use it as a CLI.
-- `release\mabi-patcher-setup.exe` (NSIS) and `release\mabi-patcher-setup.msi`: the installers. They register the file associations.
+- `gui\src-tauri\target\release\release\mabi-patcher-setup.exe` (NSIS) and `gui\src-tauri\target\release\release\mabi-patcher-setup.msi` (MSI): the installers. Tauri writes them under `gui\src-tauri\target\release\bundle\{nsis,msi}`; `gui\rename-bundles.mjs` (the npm `posttauri` hook) renames them into that `release\release` folder. They register the file associations.
+
+The GNU/mingw Windows target is not used for the GUI or installers - it is only needed for the optional `build-mingw.sh` CLI cross-compile (see [docs/BUILD_TARGETS.md](docs/BUILD_TARGETS.md)).
 
 `build-all.bat` does the same after a full clean.
 
