@@ -5037,13 +5037,37 @@ fn toggle_nps64_proxy(enable: bool) -> Result<ModCapabilities, String> {
 
 
 
+/// Scan a mods directory and log each unreadable/unparseable .mod once to the GUI
+/// log console (and log file). A malformed .mod (for example invalid TOML) is the
+/// reason Launch All can be hidden and why the Mods tab shows an error row; logging
+/// it here makes the cause visible even if the Mods tab is never opened.
+static MOD_SCAN_WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+
+fn scan_mods_logged(dir: &std::path::Path) -> Vec<(std::path::PathBuf, anyhow::Result<mod_file::ModPackage>)> {
+    let results = mod_file::scan_mods(dir);
+    for (path, result) in &results {
+        if let Err(error) = result {
+            let key = format!("{}|{}", path.display(), error);
+            let fresh = MOD_SCAN_WARNED
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+                .lock()
+                .map(|mut seen| seen.insert(key))
+                .unwrap_or(true);
+            if fresh {
+                log::warn!("[Mods] {}: {}", path.display(), error);
+            }
+        }
+    }
+    results
+}
+
 /// Scan the mods/ directory for .mod files and return metadata.
 
 #[tauri::command]
 
 fn list_mod_files() -> Vec<ModInfo> {
     let dir = resolve_mods_dir();
-    mod_file::scan_mods(&dir)
+    scan_mods_logged(&dir)
 
         .into_iter()
 
@@ -5150,7 +5174,7 @@ fn mods_ui_feature(app: tauri::AppHandle, feature: String, mod_files_enabled: Op
         }
     }
     dirs.into_iter().any(|dir| {
-        mod_file::scan_mods(&dir).into_iter().any(|(_path, res)| match res {
+        scan_mods_logged(&dir).into_iter().any(|(_path, res)| match res {
             Ok(pkg) => pkg.meta.enabled && pkg.ui_feature(&feature),
             Err(_) => false,
         })
@@ -5230,7 +5254,7 @@ fn sync_runtime_mod_patches(mod_files_enabled: bool) -> Result<usize, String> {
     }
     let dir = resolve_mods_dir();
     let mut patches = Vec::new();
-    for (_path, res) in mod_file::scan_mods(&dir) {
+    for (_path, res) in scan_mods_logged(&dir) {
         if let Ok(pkg) = res {
             if pkg.meta.enabled {
                 patches.extend(pkg.memory_patches);

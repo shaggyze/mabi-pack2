@@ -563,12 +563,12 @@ class App {
                     }
                 }
             }
-        } catch (e) { console.error("Failed to load config", e); }
+        } catch (e) { console.error("Failed to load config", e); this.log(this.t("log_config_load_failed", [String(e)]), "error"); }
 
         // Pack the loose uotiara files now, so the first apply only copies entries.
         if (isTauri() && this.config.patcher_game_path) {
             this.modsPrepared = invoke<ModsPrepareReport | null>("prepare_mods_cache", { gamePath: this.config.patcher_game_path })
-                .catch(e => { console.warn("prepare_mods_cache", e); return null; });
+                .catch(e => { console.warn("prepare_mods_cache", e); this.log(this.t("log_mods_prepare_failed", [String(e)]), "warn"); return null; });
         }
 
         // Pre-fetch all engine salts in the background
@@ -577,6 +577,7 @@ class App {
             this.log(`[BOOT] Loaded ${this.engineSalts.length} engine salts.`);
         }).catch(err => {
             console.error("Failed to fetch salts", err);
+            this.log(this.t("log_salts_fetch_failed", [String(err)]), "warn");
             this.engineSalts = ["})wWb4?-sVGHNoPKpc", "@6QeTuOaDgJlZcBm#9", "CuAVPMZx:E96:(Rxdw"];
         });
 
@@ -585,7 +586,7 @@ class App {
             try {
                 this.engineSalts = await invoke("get_all_salts") as string[];
                 this.log(this.t("log_salts_remote_merged", [String(this.engineSalts.length)]));
-            } catch (e) { console.error("Failed to refresh salts", e); }
+            } catch (e) { console.error("Failed to refresh salts", e); this.log(this.t("log_salts_refresh_failed", [String(e)]), "warn"); }
         });
 
         // 3. Apply Theme Immediately
@@ -2457,7 +2458,7 @@ class App {
                 modFilesEnabled: this.config.mod_install_mod_files !== false,
                 gamePath: (this.config.patcher_game_path || "").trim() || null,
             }) as boolean;
-        } catch { return false; }
+        } catch (e) { this.log(this.t("log_mods_feature_failed", [String(e)]), "warn"); return false; }
     }
 
     /** Launch All only makes sense with an enabled multi-client mod installed. */
@@ -2779,6 +2780,7 @@ class App {
                 for (const g of groups.values()) g.refresh();
             }
         } catch (e) {
+            this.log(this.t("log_mods_list_failed", [String(e)]), "error");
             if (empty) { empty.textContent = String(e); empty.style.display = ""; }
         }
         void this.updateLaunchAllVisibility();
@@ -2812,6 +2814,7 @@ class App {
                 await this.loadWebModCatalog();
                 this.populateModCategories();
             } catch (e) {
+                this.log(this.t("mods_catalog_failed", [String(e)]), "warn");
                 if (this.modBrowserMode === 'remote' && empty) {
                     empty.textContent = this.t("mods_catalog_failed", [String(e)]);
                     empty.style.display = "";
@@ -3789,7 +3792,7 @@ class App {
         invoke("save_pending_changes", {
             archive: this.currentArchive,
             changes: this.vfsPending,
-        }).catch((e: unknown) => console.warn("[VFS] Could not persist pending changes:", e));
+        }).catch((e: unknown) => { console.warn("[VFS] Could not persist pending changes:", e); this.log(this.t("log_vfs_save_failed", [String(e)]), "warn"); });
     }
 
     private renderVfsPending() {
@@ -7423,7 +7426,7 @@ class App {
     private async saveConfig() {
         try {
             await invoke("set_config", { config: this.config });
-        } catch (e) { console.error("Save config error", e); }
+        } catch (e) { console.error("Save config error", e); this.log(this.t("log_config_save_failed", [String(e)]), "error"); }
     }
 
     private log(message: string, level: string = "info", fromRust: boolean = false) {
