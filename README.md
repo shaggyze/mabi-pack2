@@ -5,7 +5,7 @@ mabi-patcher is a toolkit for Mabinogi. It does two jobs:
 - **Archive tool.** Opens, extracts, previews, edits and builds the game's `.it` and `.pack` archives.
 - **Launcher.** Logs in to Nexon, patches and repairs the game, and starts it without the Nexon Launcher. It works on Windows and on Linux / Steam Deck (through Wine).
 
-It comes as a desktop app (Windows) and a command-line program (Windows and Linux). The same program can also run a local REST API with a web UI, and a built-in MCP server for AI clients.
+It comes as a desktop app (Windows and Linux) and a command-line program (Windows and Linux). The same program can also run a local REST API with a web UI, and a built-in MCP server for AI clients.
 
 Detailed documentation is in [docs/](docs/README.md).
 
@@ -158,7 +158,7 @@ Community mods (including companion programs that run alongside the game) are in
 
 ## Download and build
 
-Each [release](https://github.com/shaggyze/mabi-pack2/releases/latest) carries `mabi-patcher.exe` (portable desktop app and CLI), the NSIS and MSI installers and `mabi-pack2_batches.zip`. The newest exe is always at <https://github.com/shaggyze/mabi-pack2/releases/latest/download/mabi-patcher.exe>.
+Each [release](https://github.com/shaggyze/mabi-pack2/releases/latest) carries `mabi-patcher.exe` (portable desktop app and CLI), the NSIS and MSI installers and `mabi-pack2_batches.zip`, plus the Linux builds: `mabi-patcher-gui-linux-x86_64` (native desktop app), `mabi-patcher-linux-x86_64` (CLI) and `install.sh` (one-line Linux installer). The newest assets are always at `https://github.com/shaggyze/mabi-pack2/releases/latest/download/<name>`.
 
 The desktop app checks for a newer release at startup and shows it in the log and in Settings › Engine. **Update to X** there downloads the new exe, checks that it runs and reports the expected version, replaces the running exe and restarts. **Install mabi-patcher updates automatically** does this at startup without a click. Both settings can be turned off. Replacing an exe under `Program Files` needs the app to run as administrator; otherwise use the installer.
 
@@ -169,7 +169,7 @@ Startup runs these steps in order, each behind its own setting:
 3. Game files: **Check for game updates on start** and **Auto-update on launch** (Settings › Patcher). Current files skip the patch.
 4. **Launch the game after the startup updates** launches with the active profile. It skips the launch when the game files are still out of date. The `after_launch` hook starts other programs after the game.
 
-The CI build of the Linux CLI is on the **Actions** tab (`CLI build` workflow).
+CI builds the Linux CLI (`CLI build` workflow) and the Linux binaries attached to every release (`Release` workflow).
 
 ### Windows (desktop app + CLI)
 

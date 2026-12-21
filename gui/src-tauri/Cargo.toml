@@ -1,6 +1,6 @@
 [package]
 name = "mabi-patcher"
-version = "2.0.15"
+version = "2.0.16"
 description = "mabi-patcher: Mabinogi Archive & Patcher Suite"
 authors = ["ShaggyZE <shaggyze@gmail.com>"]
 edition = "2021"
@@ -14,7 +14,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "unstable"] }
+# 2.13+ pulls tao 0.38+, which fixes dead Wayland CSD titlebar buttons (tao #1299 / tauri #15460).
+tauri = { version = "2.13", features = ["tray-icon", "unstable"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -27,7 +28,7 @@ image = { version = "0.25", default-features = false, features = ["dds", "png"] 
 image_dds = "0.7"
 clap = "~3.2.25"
 walkdir = "2"
-tauri-plugin-dialog = "2"
+tauri-plugin-dialog = "2.9"
 tauri-plugin-fs = "2"
 tauri-plugin-shell = "2"
 base64 = "0.22"
@@ -51,8 +52,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # Browser tab pages are reparented into a GtkFixed overlay over the main webview
 # (Tauri's Linux child webview support adds them to the window's vertical box,
 # which puts them below the whole GUI).
-gtk = { version = "0.18", features = ["v3_24"] }
-webkit2gtk = { version = "2", features = ["v2_40"] }
+gtk = { version = "0.19", features = ["v3_24"] }
+webkit2gtk = { version = "3", features = ["v2_40"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
