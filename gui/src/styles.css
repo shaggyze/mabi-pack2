@@ -857,6 +857,18 @@ details.mod-item > summary::-webkit-details-marker { margin-right: 4px; }
 .mod-sub-name { font-family: monospace; }
 .mod-sub-desc { opacity: .5; }
 
+/* Installed site-mod groups (UOTiara data / Uiscia's mods) */
+.mods-subhead { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; opacity: .55; padding: 2px 2px 0; }
+.mod-group { border: 1px solid var(--border, rgba(255,255,255,.08)); border-radius: 6px; background: rgba(255,255,255,.025); }
+.mod-group > summary.mod-group-header { display: flex; align-items: center; gap: 6px; padding: 7px 8px; cursor: pointer; list-style: none; }
+.mod-group > summary.mod-group-header::-webkit-details-marker { display: none; }
+.mod-group > summary.mod-group-header::before { content: '▸'; font-size: 10px; opacity: .6; }
+.mod-group[open] > summary.mod-group-header::before { content: '▾'; }
+.mod-group-name { font-weight: 700; font-size: 11px; }
+.mod-group-switch { margin-left: auto; }
+.mod-group-items { display: flex; flex-direction: column; gap: 4px; padding: 0 6px 6px; }
+.mods-group-empty { font-size: 10px; opacity: .45; font-style: italic; padding: 2px 2px 4px; }
+
 /* Launcher update status */
 .launcher-update-status { font-size: 12px; padding: 6px 8px; border-radius: 4px; margin-top: 6px; border: 1px solid transparent; }
 .launcher-update-status.update-available { background: rgba(251,191,36,.1); border-color: rgba(251,191,36,.3); color: #fbbf24; }
@@ -1341,9 +1353,11 @@ button.run-btn {
 .browser-script-error { color: #f87171; font-size: 11px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* Community Mods card sizes to its content below the main mods card. */
 .mods-panel { overflow-y: auto; }
-/* The main card keeps room for its list, which scrolls inside it; the
-   panel scrolls to reach the Community card below. */
-.mods-panel > .card:first-child { min-height: 480px; overflow: hidden; }
+/* The main card sizes to its content (the list scrolls inside it) so the
+   actions row and the Community Mods card below stay reachable; the panel
+   scrolls when both cards do not fit. */
+.mods-panel > .card:first-child { flex: 0 0 auto; min-height: 0; overflow: visible; }
+.mods-panel .mods-list { max-height: 260px; min-height: 80px; flex: 0 1 auto; }
 .mods-panel > .card.community-card { flex: 0 0 auto; }
 .community-status { font-size: 12px; margin: 6px 0; }
 .community-status[data-state="ok"] { color: #4ade80; font-weight: 600; }

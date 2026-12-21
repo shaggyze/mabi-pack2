@@ -258,6 +258,8 @@ interface WebMod {
     files?: number;
     hasDelete?: boolean;
     tags?: string[];
+    /** Catalog package: uotiara (data mods) or uiscias (Uiscia's mods). */
+    package?: string;
     /** Latest catalog revision id (`/api/mods/catalog`); null/absent = archived. */
     revision?: string | null;
     /** Every revision, newest first. */
@@ -276,6 +278,37 @@ interface WebModVersion {
 }
 
 /** The website's Mods page. Older configs store it as the catalog URL. */
+/** One installed .mod file as returned by list_mod_files. */
+interface LocalMod {
+    file: string;
+    name: string;
+    version?: string;
+    author?: string;
+    description?: string;
+    tags?: string[];
+    file_count: number;
+    is_public: boolean;
+    error?: string;
+    mod_type: string;
+    memory_patch_count: number;
+    enabled: boolean;
+    items: Array<{ kind: string; name: string; enabled: boolean; category?: string; description?: string }>;
+}
+
+/** One collapsible group of installed website mods on the Mods tab. */
+interface ModGroupState {
+    key: string;
+    details: HTMLDetailsElement;
+    body: HTMLDivElement;
+    count: HTMLElement;
+    sw: HTMLInputElement;
+    empty: HTMLElement;
+    items: LocalMod[];
+    rows: Map<string, { el: HTMLDetailsElement; sw: HTMLInputElement }>;
+    busy: boolean;
+    refresh: () => void;
+}
+
 const DEFAULT_MOD_CATALOG_URL = "https://shaggyze.website/mabipatcher/mods";
 /** The website's versioned catalog (JSON): mods with every revision. */
 const SITE_MOD_CATALOG_API = "https://shaggyze.website/api/mods/catalog";
@@ -530,12 +563,12 @@ class App {
                     }
                 }
             }
-        } catch (e) { console.error("Failed to load config", e); }
+        } catch (e) { console.error("Failed to load config", e); this.log(this.t("log_config_load_failed", [String(e)]), "error"); }
 
         // Pack the loose uotiara files now, so the first apply only copies entries.
         if (isTauri() && this.config.patcher_game_path) {
             this.modsPrepared = invoke<ModsPrepareReport | null>("prepare_mods_cache", { gamePath: this.config.patcher_game_path })
-                .catch(e => { console.warn("prepare_mods_cache", e); return null; });
+                .catch(e => { console.warn("prepare_mods_cache", e); this.log(this.t("log_mods_prepare_failed", [String(e)]), "warn"); return null; });
         }
 
         // Pre-fetch all engine salts in the background
@@ -544,6 +577,7 @@ class App {
             this.log(`[BOOT] Loaded ${this.engineSalts.length} engine salts.`);
         }).catch(err => {
             console.error("Failed to fetch salts", err);
+            this.log(this.t("log_salts_fetch_failed", [String(err)]), "warn");
             this.engineSalts = ["})wWb4?-sVGHNoPKpc", "@6QeTuOaDgJlZcBm#9", "CuAVPMZx:E96:(Rxdw"];
         });
 
@@ -552,7 +586,7 @@ class App {
             try {
                 this.engineSalts = await invoke("get_all_salts") as string[];
                 this.log(this.t("log_salts_remote_merged", [String(this.engineSalts.length)]));
-            } catch (e) { console.error("Failed to refresh salts", e); }
+            } catch (e) { console.error("Failed to refresh salts", e); this.log(this.t("log_salts_refresh_failed", [String(e)]), "warn"); }
         });
 
         // 3. Apply Theme Immediately
@@ -2424,7 +2458,7 @@ class App {
                 modFilesEnabled: this.config.mod_install_mod_files !== false,
                 gamePath: (this.config.patcher_game_path || "").trim() || null,
             }) as boolean;
-        } catch { return false; }
+        } catch (e) { this.log(this.t("log_mods_feature_failed", [String(e)]), "warn"); return false; }
     }
 
     /** Launch All only makes sense with an enabled multi-client mod installed. */
@@ -2432,6 +2466,21 @@ class App {
         const btn = document.getElementById("btn-launcher-launch-all");
         if (!btn) return;
         btn.classList.toggle("hidden", !(await this.modsSupportMulticlient()));
+    }
+
+    /** Write .mod parse/read errors shown in the Mods list to the Logs console.
+     *  Called when the Mods tab opens (and on refresh while it is open) so a bad
+     *  .mod is visible in the console, not only in its list row. */
+    private logModParseErrors() {
+        document.querySelectorAll("#mods-list .mod-item-err").forEach(el => {
+            const row = el.closest(".mod-item");
+            const name = row?.querySelector(".mod-item-name")?.textContent || "mod";
+            const message = el.textContent || "";
+            const key = name + "|" + message;
+            if (!message || this.modParseWarned.has(key)) return;
+            this.modParseWarned.add(key);
+            this.log(this.t("log_mod_parse_failed", [name, message]), "error");
+        });
     }
 
     private async refreshModsList() {
@@ -2446,30 +2495,49 @@ class App {
         const path  = document.getElementById("mods-path");
         if (!list) return;
         list.classList.toggle("mods-files-disabled", this.config.mod_install_mod_files === false);
-        list.querySelectorAll(".mod-item").forEach(el => el.remove());
+        const clearRows = () => list.querySelectorAll(".mod-item, .mod-group, .mods-subhead").forEach(el => el.remove());
+        clearRows();
         if (empty) { empty.textContent = this.t("mods_empty_local"); empty.style.display = ""; }
         try {
             const dir  = await invoke("get_mods_dir") as string;
-            const mods = await invoke("list_mod_files") as Array<{
-                file: string; name: string; version?: string; author?: string;
-                description?: string; tags?: string[]; file_count: number; is_public: boolean; error?: string;
-                mod_type: string; memory_patch_count: number; enabled: boolean;
-                items: Array<{ kind: string; name: string; enabled: boolean; category?: string; description?: string }>;
-            }>;
+            const mods = await invoke("list_mod_files") as LocalMod[];
             if (this.modBrowserMode !== 'local') return; // switched views while loading
             if (path) path.textContent = dir;
-            list.querySelectorAll(".mod-item").forEach(el => el.remove());
+            clearRows();
             if (empty) empty.style.display = mods.length === 0 ? "" : "none";
-            // .mod metadata is user-supplied: build rows with textContent only.
-            for (const m of mods) {
+
+            const siteIdOf = (m: LocalMod): number | null => {
+                const hit = m.file.match(/^MOD(\d{4})/i) || (m.name || "").match(/^MOD(\d{4})/i);
+                return hit ? parseInt(hit[1], 10) : null;
+            };
+            // A mod installed from the website catalog carries the website tag and
+            // "Synced from mabipatcher catalog" in its generated description.
+            const isSiteMod = (m: LocalMod): boolean => {
+                if (siteIdOf(m) === null) return false;
+                return (m.tags ?? []).some(tg => tg.toLowerCase() === "website")
+                    || /^Synced from mabipatcher catalog/i.test(m.description ?? "")
+                    || /^MOD\d{4}\b/i.test(m.file);
+            };
+            // The site catalog groups mods by package: uotiara (data mods) and
+            // uiscias (Uiscia's mods). Installed .mod files do not store the package,
+            // so map the MOD#### id through the loaded catalog, else fall back to the
+            // catalog's id ranges (uotiara 1..999, uiscias 1000+).
+            const packageOf = (m: LocalMod): string => {
+                const id = siteIdOf(m);
+                if (id === null) return "website";
+                const cat = this.webModCatalog?.find(w => w.id === id);
+                if (cat?.package === "uotiara" || cat?.package === "uiscias") return cat.package;
+                return id >= 1000 ? "uiscias" : "uotiara";
+            };
+
+            // Build one .mod row (same layout as before); afterToggled updates its group.
+            const buildRow = (m: LocalMod, afterToggled?: () => void): { el: HTMLElement; sw?: HTMLInputElement } => {
                 if (m.error) {
-                    const el = elText("div", "mod-item");
-                    el.append(elText("span", "mod-item-name", m.file), elText("span", "mod-item-err", m.error));
-                    list.insertBefore(el, empty);
-                    continue;
+                    const e = elText("div", "mod-item");
+                    e.append(elText("span", "mod-item-name", m.file), elText("span", "mod-item-err", m.error));
+                    return { el: e };
                 }
-                // Collapsed by default: a <details> whose summary shows the name,
-                // item count, and a quick enable/disable switch.
+                // .mod metadata is user-supplied: build rows with textContent only.
                 const el = document.createElement("details");
                 el.className = "mod-item";
                 el.classList.toggle("mod-disabled", !m.enabled);
@@ -2479,7 +2547,7 @@ class App {
                 const countEl = elText("span", "mod-item-count", "");
                 const updateCount = () => {
                     const enabledCount = m.items.filter(it => it.enabled).length;
-                    const label = enabledCount < m.items.length ? `${enabledCount}/${m.items.length}` : String(m.items.length);
+                    const label = enabledCount < m.items.length ? enabledCount + "/" + m.items.length : String(m.items.length);
                     countEl.textContent = this.t("mods_item_count", [label]);
                 };
                 updateCount();
@@ -2512,6 +2580,7 @@ class App {
                         }
                         void this.updateLaunchAllVisibility();
                         this.scheduleApplyMods();
+                        afterToggled?.();
                     } catch (err) {
                         swInput.checked = m.enabled;
                         this.log(this.t("mods_toggle_failed", [m.name, String(err)]), "error");
@@ -2612,11 +2681,124 @@ class App {
                 }
 
                 el.append(body);
-                list.insertBefore(el, empty);
+                return { el, sw: swInput };
+            };
+
+            // 1) Local /mods/*.mod files (anything not synced from the website) at the top.
+            const localMods = mods.filter(m => m.error ? !/^MOD\d{4}\b/i.test(m.file) : !isSiteMod(m));
+            const siteMods = mods.filter(m => m.error ? /^MOD\d{4}\b/i.test(m.file) : isSiteMod(m));
+            localMods.sort((a, b) => (a.error ? 0 : 1) - (b.error ? 0 : 1) || (a.name || a.file).localeCompare(b.name || b.file));
+            if (localMods.length) {
+                list.insertBefore(elText("div", "mods-subhead", this.t("mods_group_local")), empty);
+                for (const m of localMods) list.insertBefore(buildRow(m).el, empty);
+            }
+
+            // 2) Installed website mods grouped by catalog package, each collapsible
+            //    with a master switch that turns every mod in the group on/off.
+            if (siteMods.length) {
+                const makeGroup = (key: "uotiara" | "uiscias", title: string): ModGroupState => {
+                    const details = elText("details", "mod-group") as HTMLDetailsElement;
+                    details.dataset.group = key;
+                    const summary = elText("summary", "mod-group-header");
+                    summary.append(elText("span", "mod-group-name", title));
+                    const count = elText("span", "mod-item-count", "");
+                    summary.append(count);
+                    const swLabel = document.createElement("label");
+                    swLabel.className = "switch switch-sm mod-group-switch";
+                    swLabel.dataset.tooltip = "tooltip_mods_group_toggle";
+                    swLabel.addEventListener("click", e => e.stopPropagation());
+                    const swInput = document.createElement("input");
+                    swInput.type = "checkbox";
+                    const swSlider = document.createElement("span");
+                    swSlider.className = "slider";
+                    swLabel.append(swInput, swSlider);
+                    summary.append(swLabel);
+                    const body = elText("div", "mod-group-items") as HTMLDivElement;
+                    const emptyEl = elText("div", "mods-group-empty", this.t("mods_group_empty")) as HTMLDivElement;
+                    emptyEl.style.display = "none";
+                    body.append(emptyEl);
+                    details.append(summary, body);
+                    const state: ModGroupState = { key, details, body, count, sw: swInput, empty: emptyEl, items: [], rows: new Map(), busy: false, refresh: () => {} };
+                    state.refresh = () => {
+                        const total = state.items.length;
+                        const enabled = state.items.filter(m => m.enabled).length;
+                        count.textContent = this.t("mods_item_count", [enabled < total ? enabled + "/" + total : String(total)]);
+                        swInput.checked = total > 0 && enabled === total;
+                        swInput.indeterminate = enabled > 0 && enabled < total;
+                        swInput.disabled = total === 0 || state.busy;
+                        emptyEl.style.display = total === 0 ? "" : "none";
+                    };
+                    swInput.addEventListener("change", () => {
+                        if (state.busy) return;
+                        const target = swInput.checked;
+                        void (async () => {
+                            state.busy = true;
+                            swInput.disabled = true;
+                            for (const r of state.rows.values()) r.sw.disabled = true;
+                            try {
+                                const files = state.items.map(m => m.file);
+                                if (files.length) await invoke("set_mods_enabled", { files, enabled: target });
+                                for (const m of state.items) {
+                                    m.enabled = target;
+                                    const r = state.rows.get(m.file);
+                                    if (r) { r.el.classList.toggle("mod-disabled", !target); r.sw.checked = target; }
+                                }
+                                if (key === "uotiara") {
+                                    const ids = state.items.map(m => siteIdOf(m)).filter((id): id is number => id !== null);
+                                    const inst = this.uotiara?.install;
+                                    if (this.config.uotiara_sync && inst && ids.length) {
+                                        try {
+                                            await invoke("set_uotiara_mods_installed", { ids, installed: target });
+                                            for (const e of inst.mods) if (ids.includes(e.id)) e.installed = target;
+                                            this.renderUotiaraStatus();
+                                        } catch (e) {
+                                            this.log(this.t("log_uotiara_write_failed", [String(e)]), "warn");
+                                        }
+                                    }
+                                }
+                                if (state.items.some(m => m.mod_type === "runtime" || m.mod_type === "hybrid")) {
+                                    await invoke("sync_runtime_mod_patches", { modFilesEnabled: this.config.mod_install_mod_files !== false }).catch(() => {});
+                                }
+                                void this.updateLaunchAllVisibility();
+                                this.scheduleApplyMods();
+                            } catch (e) {
+                                this.log(this.t("mods_toggle_failed", [title, String(e)]), "error");
+                            } finally {
+                                state.busy = false;
+                                for (const r of state.rows.values()) r.sw.disabled = false;
+                                state.refresh();
+                            }
+                        })();
+                    });
+                    return state;
+                };
+                const groups = new Map<string, ModGroupState>();
+                for (const def of [{ key: "uotiara" as const, title: this.t("mods_group_uotiara") }, { key: "uiscias" as const, title: this.t("mods_group_uiscias") }]) {
+                    const g = makeGroup(def.key, def.title);
+                    groups.set(def.key, g);
+                    list.insertBefore(g.details, empty);
+                }
+                siteMods.sort((a, b) => (siteIdOf(a) ?? 0) - (siteIdOf(b) ?? 0));
+                for (const m of siteMods) {
+                    const g = groups.get(packageOf(m)) ?? groups.get("uotiara")!;
+                    if (m.error) {
+                        const row = elText("div", "mod-item");
+                        row.append(elText("span", "mod-item-name", m.file), elText("span", "mod-item-err", m.error));
+                        g.body.insertBefore(row, g.empty);
+                        continue;
+                    }
+                    const built = buildRow(m, () => g.refresh());
+                    g.items.push(m);
+                    g.rows.set(m.file, { el: built.el as HTMLDetailsElement, sw: built.sw! });
+                    g.body.insertBefore(built.el, g.empty);
+                }
+                for (const g of groups.values()) g.refresh();
             }
         } catch (e) {
+            this.log(this.t("log_mods_list_failed", [String(e)]), "error");
             if (empty) { empty.textContent = String(e); empty.style.display = ""; }
         }
+        if (document.getElementById("mods")?.classList.contains("active")) this.logModParseErrors();
         void this.updateLaunchAllVisibility();
     }
 
@@ -2641,13 +2823,14 @@ class App {
         if (!list) return;
         const url = this.modCatalogUrl();
         if (path) path.textContent = url;
-        list.querySelectorAll(".mod-item").forEach(el => el.remove());
+        list.querySelectorAll(".mod-item, .mod-group, .mods-subhead").forEach(el => el.remove());
         if (!this.webModCatalog || force) {
             if (empty) { empty.textContent = this.t("mods_loading"); empty.style.display = ""; }
             try {
                 await this.loadWebModCatalog();
                 this.populateModCategories();
             } catch (e) {
+                this.log(this.t("mods_catalog_failed", [String(e)]), "warn");
                 if (this.modBrowserMode === 'remote' && empty) {
                     empty.textContent = this.t("mods_catalog_failed", [String(e)]);
                     empty.style.display = "";
@@ -3024,7 +3207,7 @@ class App {
                 .some(s => (s || "").toLowerCase().includes(q))));
 
         const scroll = list.scrollTop;
-        list.querySelectorAll(".mod-item").forEach(el => el.remove());
+        list.querySelectorAll(".mod-item, .mod-group, .mods-subhead").forEach(el => el.remove());
         const count = document.getElementById("mods-count");
         if (count) count.textContent = this.t("mods_count", [
             String(shown.length), String(this.webModCatalog.length), String(this.webModsInstalled.size)]);
@@ -3164,6 +3347,8 @@ class App {
     private modsPrepared: Promise<ModsPrepareReport | null> = Promise.resolve(null);
     /** The Mods tab's first community sync; it can download mods at startup. */
     private communityFirstSync: Promise<void> = Promise.resolve();
+    /** .mod row errors already written to the Logs console this session. */
+    private modParseWarned = new Set<string>();
 
     /** Rebuild the game's uotiara_00001.it 3 s after the last mod change, so a
      *  sync of many mods builds it once. */
@@ -3625,7 +3810,7 @@ class App {
         invoke("save_pending_changes", {
             archive: this.currentArchive,
             changes: this.vfsPending,
-        }).catch((e: unknown) => console.warn("[VFS] Could not persist pending changes:", e));
+        }).catch((e: unknown) => { console.warn("[VFS] Could not persist pending changes:", e); this.log(this.t("log_vfs_save_failed", [String(e)]), "warn"); });
     }
 
     private renderVfsPending() {
@@ -6385,6 +6570,7 @@ class App {
                 // it must be hidden by hand when another tab shows.
                 if (tab === "browser") this.showBrowserTab();
                 else this.hideBrowserTab();
+                if (tab === "mods") this.logModParseErrors();
             });
         });
 
@@ -7259,7 +7445,7 @@ class App {
     private async saveConfig() {
         try {
             await invoke("set_config", { config: this.config });
-        } catch (e) { console.error("Save config error", e); }
+        } catch (e) { console.error("Save config error", e); this.log(this.t("log_config_save_failed", [String(e)]), "error"); }
     }
 
     private log(message: string, level: string = "info", fromRust: boolean = false) {

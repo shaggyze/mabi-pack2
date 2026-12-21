@@ -4,11 +4,11 @@ One source tree, several artefacts. Which crate you build decides what you get:
 
 | target | command | artefact |
 |---|---|---|
-| Windows GUI | `build-windows.bat [skip-install] [nobundle] [nopause]` | `mabi-patcher.exe` + installers (`gui/src-tauri` crate) |
+| Windows GUI | `build-windows.bat [skip-install] [nobundle] [nopause]` | `mabi-patcher.exe` + installers in `gui/src-tauri/target/release/release/` (`gui/src-tauri` crate, MSVC) |
 | Linux CLI | `./build-linux.sh` | `release/mabi-patcher-linux-x86_64` (root crate) |
 | Linux GUI | `./build-linux.sh` | `release/mabi-patcher-gui-linux-x86_64` (needs `--features tauri/custom-protocol`) |
 | Wine hand-off pair | `./build-wine.sh` | native Linux CLI **plus** `mabi-patcher.exe` (msvc via cargo-xwin) - keep both together |
-| Windows CLI via mingw | `./build-mingw.sh` | `release/mabi-patcher-win-mingw-x86_64.exe` |
+| Windows CLI via mingw (optional; not in releases) | `./build-mingw.sh` | `release/mabi-patcher-win-mingw-x86_64.exe` |
 | Run under Wine | `./run-wine.sh <args>` | applies the vcruntime/msvcp/dbghelp native overrides first |
 | Run under Proton | `PROTON_DIR=... ./run-proton.sh <args>` | uses Proton's wine with a private compat data path |
 | Run under Lutris | `./run-lutris.sh <args>` | uses the WINEPREFIX/LUTRIS_WINE Lutris exports |
@@ -28,6 +28,8 @@ and the GUI, not two builds of the same thing.
 
 ## Notes
 
+* The Windows GUI and installers are built with the MSVC toolchain on Windows. The `x86_64-pc-windows-gnu` target is only for the optional `build-mingw.sh` CLI cross-compile; releases and the Linux installer use the MSVC Windows build plus the native Linux binaries, so the GNU build is not required.
+* Installers are compiled by Tauri's bundler into `gui/src-tauri/target/release/bundle/nsis` and `.../bundle/msi`, then the npm `posttauri` hook (`gui/rename-bundles.mjs`) renames them to `gui/src-tauri/target/release/release/mabi-patcher-setup.exe` and `mabi-patcher-setup.msi`. `build2.bat` copies only `mabi-patcher.exe` to the repo root.
 * Every launcher/patcher fix lives in the shared `src/launcher/*` core, so rebuilding any target picks
   them all up - there is no per-platform patch list to maintain.
 * `gui/dist` must be rebuilt (`npm run build`) before the Linux GUI, because the Linux Tauri build

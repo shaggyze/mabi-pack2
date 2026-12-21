@@ -76,6 +76,7 @@ fn client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(120))
         .redirect(reqwest::redirect::Policy::none())
+        .user_agent("mabi-patcher")
         .build()
         .map_err(|e| format!("Could not start the HTTP client: {e}"))
 }
@@ -314,32 +315,49 @@ fn install(token: &str, root: &Path, item: &CommunityMod) -> Result<Subscription
     fs::create_dir_all(mods_dir)
         .map_err(|e| format!("Could not create the mods folder {}: {}", mods_dir.display(), e))?;
     validate_item(item)?;
-    let response = client()?
-        .get(format!("{}{}", origin(), item.download))
-        .bearer_auth(token)
-        .send()
-        .map_err(|_| "Mod download failed.".to_string())?;
-    if !response.status().is_success() {
-        return Err("Mod is no longer available or approved.".into());
-    }
-    let mut bytes = Vec::new();
-    response
-        .take(item.size + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "Mod download was interrupted.")?;
-    if bytes.len() as u64 != item.size || format!("{:x}", Sha256::digest(&bytes)) != item.sha256 {
-        return Err("Mod integrity check failed; previous version was kept.".into());
-    }
-    // Archive headers depend on their filename, so the package keeps its exact name and
-    // lives directly in the mods folder (no per-id subfolder): the generated .mod then
-    // references it by a bare filename, and mod + package together stay portable.
+    // Reuse an already-downloaded package that matches the feed. If the subscription
+    // manifest was lost or an install failed after the download, the old flow fetched
+    // the same bytes again on every sync; reusing them avoids that.
     let filename = item.filename.clone();
     let destination = mods_dir.join(&filename);
-    let temporary = mods_dir.join(format!(".{}.pending", item.id));
-    fs::write(&temporary, &bytes).map_err(|e| e.to_string())?;
-    // Atomic replace: a failed write leaves the previous package untouched.
-    fs::rename(&temporary, &destination)
-        .map_err(|e| format!("Could not store {}: {}", destination.display(), e))?;
+    let bytes = match fs::read(&destination) {
+        Ok(existing)
+            if existing.len() as u64 == item.size
+                && format!("{:x}", Sha256::digest(&existing)) == item.sha256 =>
+        {
+            existing
+        }
+        _ => {
+            let response = client()?
+                .get(format!("{}{}", origin(), item.download))
+                .bearer_auth(token)
+                .send()
+                .map_err(|_| "Mod download failed.".to_string())?;
+            if !response.status().is_success() {
+                return Err("Mod is no longer available or approved.".into());
+            }
+            let mut downloaded = Vec::new();
+            response
+                .take(item.size + 1)
+                .read_to_end(&mut downloaded)
+                .map_err(|_| "Mod download was interrupted.")?;
+            if downloaded.len() as u64 != item.size
+                || format!("{:x}", Sha256::digest(&downloaded)) != item.sha256
+            {
+                return Err("Mod integrity check failed; previous version was kept.".into());
+            }
+            // Archive headers depend on their filename, so the package keeps its exact
+            // name and lives directly in the mods folder (no per-id subfolder): the
+            // generated .mod then references it by a bare filename, and mod + package
+            // together stay portable.
+            let temporary = mods_dir.join(format!(".{}.pending", item.id));
+            fs::write(&temporary, &downloaded).map_err(|e| e.to_string())?;
+            // Atomic replace: a failed write leaves the previous package untouched.
+            fs::rename(&temporary, &destination)
+                .map_err(|e| format!("Could not store {}: {}", destination.display(), e))?;
+            downloaded
+        }
+    };
 
     let working_dir = mods_dir
         .parent()
@@ -454,6 +472,28 @@ fn sync_with_token(
     // a manifest that is not found makes every launch re-download the subscriptions.
     let state_dir = account_dir(&state_base(), &feed.owner);
     let mut state = state(&state_dir, &feed.owner)?;
+    // 2.0.15 moved the subscription manifest from mods/community/<account>/ into the
+    // stable data dir. Migrate an old manifest on first sync so upgrading does not
+    // treat every subscription as new and download it again.
+    let stable_manifest = [
+        state_dir.join("subscriptions.json"),
+        state_dir.join("subscriptions.previous"),
+    ];
+    if state.subscriptions.is_empty() && !stable_manifest.iter().any(|p| p.exists()) {
+        let legacy_dir = account_dir(root, &feed.owner);
+        let legacy_manifest = [
+            legacy_dir.join("subscriptions.json"),
+            legacy_dir.join("subscriptions.previous"),
+        ];
+        if legacy_dir != state_dir && legacy_manifest.iter().any(|p| p.exists()) {
+            if let Ok(legacy) = crate::community_mods::state(&legacy_dir, &feed.owner) {
+                if !legacy.subscriptions.is_empty() {
+                    let _ = save_state(&state_dir, &legacy);
+                    state = legacy;
+                }
+            }
+        }
+    }
     if let Some(id) = unsubscribe {
         if !hex(id, 32) {
             return Err("Invalid Community mod ID.".into());
@@ -702,6 +742,13 @@ mod tests {
         let first = sync_with_token(&root, "fixture-token", Some(&id), None).unwrap();
         assert_eq!(first.updated.len(), 1, "update failed: {:?}", first.errors);
         assert_eq!(fs::read(&file).unwrap(), b"old native archive");
+        // Losing the manifest must not re-download a package that is already on disk
+        // and matches the feed: sync reuses it and records the subscription again.
+        fs::remove_dir_all(account_dir(&root, "alice")).unwrap();
+        let recovered = sync_with_token(&root, "fixture-token", Some(&id), None).unwrap();
+        assert_eq!(recovered.updated.len(), 1, "recovery failed: {:?}", recovered.errors);
+        assert!(recovered.errors.is_empty());
+        assert_eq!(data.lock().unwrap().3, 1);
         {
             let mut state = data.lock().unwrap();
             state.0 = "c".repeat(32);

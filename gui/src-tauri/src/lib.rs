@@ -196,6 +196,10 @@ fn default_product_id() -> u32 { mabi_pack2::launcher::auth::DEFAULT_PRODUCT_ID 
 
 #[derive(Serialize, Deserialize, Clone)]
 
+// Tolerate older configs that are missing fields added later: each missing field
+// takes its value from Config::default() (field-level serde defaults still win).
+#[serde(default)]
+
 struct Config {
 
     theme: String,
@@ -758,7 +762,43 @@ fn get_config_path(app: &tauri::AppHandle) -> PathBuf {
 
 }
 
+/// Decode config.json bytes into text, tolerating the BOMs Windows editors add:
+/// UTF-8 with BOM (Notepad / PowerShell) and UTF-16 LE/BE (older editors). Plain
+/// UTF-8 passes through unchanged. Returns None for undecodable bytes.
+fn decode_config_bytes(bytes: &[u8]) -> Option<String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8(rest.to_vec()).ok();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        if rest.len() % 2 != 0 { return None; }
+        let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return String::from_utf16(&units).ok();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        if rest.len() % 2 != 0 { return None; }
+        let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        return String::from_utf16(&units).ok();
+    }
+    String::from_utf8(bytes.to_vec()).ok()
+}
 
+/// Read config.json as text with BOM tolerance (see decode_config_bytes).
+fn read_config_text(path: &std::path::Path) -> std::io::Result<String> {
+    let bytes = fs::read(path)?;
+    decode_config_bytes(&bytes).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "config.json is not valid UTF-8/UTF-16 text")
+    })
+}
+
+/// Parse config.json text: strip any leftover BOM/whitespace, treat an empty file as
+/// defaults (there are no settings to lose), and return None when JSON is invalid.
+fn parse_config_text(text: &str) -> Option<Config> {
+    let cleaned = text.trim_start_matches('\u{feff}').trim();
+    if cleaned.is_empty() {
+        return Some(Config::default());
+    }
+    serde_json::from_str::<Config>(cleaned).ok()
+}
 
 #[tauri::command]
 
@@ -906,13 +946,11 @@ fn get_config(app: tauri::AppHandle) -> Config {
 
     let path = get_config_path(&app);
 
-    if let Ok(content) = fs::read_to_string(path) {
+    match read_config_text(&path) {
 
-        serde_json::from_str(&content).unwrap_or_else(|_| Config::default())
+        Ok(text) => parse_config_text(&text).unwrap_or_else(|| Config::default()),
 
-    } else {
-
-        Config::default()
+        Err(_) => Config::default(),
 
     }
 
@@ -928,8 +966,11 @@ fn save_config(app: tauri::AppHandle, mut config: Config) {
 
     // The frontend may still hold a copy loaded before the shared-config migration:
     // never undo the migration marker or write the moved legacy values back.
-    let migrated_on_disk = fs::read_to_string(&path).ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+    let migrated_on_disk = read_config_text(&path).ok()
+        .and_then(|t| {
+            let cleaned = t.trim_start_matches('\u{feff}').trim();
+            if cleaned.is_empty() { None } else { serde_json::from_str::<serde_json::Value>(cleaned).ok() }
+        })
         .and_then(|v| v["shared_config_migrated"].as_bool())
         .unwrap_or(false);
     if migrated_on_disk || config.shared_config_migrated {
@@ -3642,7 +3683,7 @@ fn legacy_window_state_path(config_path: &std::path::Path) -> std::path::PathBuf
 /// Read config.json without falling back to defaults; used by the window-state helpers
 /// and by save_config so a settings save keeps the latest on-disk geometry.
 fn read_config_file(path: &std::path::Path) -> Option<Config> {
-    fs::read_to_string(path).ok().and_then(|text| serde_json::from_str::<Config>(&text).ok())
+    read_config_text(path).ok().and_then(|text| parse_config_text(&text))
 }
 
 /// Write config.json atomically (pretty JSON, same format as the settings save).
@@ -3656,10 +3697,17 @@ fn write_config_file(path: &std::path::Path, config: &Config) -> std::io::Result
 /// other settings intact. If config.json exists but cannot be parsed, leave it alone.
 fn persist_window_state(config_path: &std::path::Path, state: &window_state::WindowState) -> std::io::Result<()> {
     let _guard = config_write_guard();
-    let mut config = match fs::read_to_string(config_path) {
-        Ok(text) => serde_json::from_str::<Config>(&text).map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("config.json is not valid: {}", e))
-        })?,
+    let mut config = match read_config_text(config_path) {
+        Ok(text) => {
+            let cleaned = text.trim_start_matches('\u{feff}').trim();
+            if cleaned.is_empty() {
+                Config::default()
+            } else {
+                serde_json::from_str::<Config>(cleaned).map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("config.json is not valid: {}", e))
+                })?
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
         Err(e) => return Err(e),
     };
@@ -4989,13 +5037,37 @@ fn toggle_nps64_proxy(enable: bool) -> Result<ModCapabilities, String> {
 
 
 
+/// Scan a mods directory and log each unreadable/unparseable .mod once to the GUI
+/// log console (and log file). A malformed .mod (for example invalid TOML) is the
+/// reason Launch All can be hidden and why the Mods tab shows an error row; logging
+/// it here makes the cause visible even if the Mods tab is never opened.
+static MOD_SCAN_WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+
+fn scan_mods_logged(dir: &std::path::Path) -> Vec<(std::path::PathBuf, anyhow::Result<mod_file::ModPackage>)> {
+    let results = mod_file::scan_mods(dir);
+    for (path, result) in &results {
+        if let Err(error) = result {
+            let key = format!("{}|{}", path.display(), error);
+            let fresh = MOD_SCAN_WARNED
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+                .lock()
+                .map(|mut seen| seen.insert(key))
+                .unwrap_or(true);
+            if fresh {
+                log::warn!("[Mods] {}: {}", path.display(), error);
+            }
+        }
+    }
+    results
+}
+
 /// Scan the mods/ directory for .mod files and return metadata.
 
 #[tauri::command]
 
 fn list_mod_files() -> Vec<ModInfo> {
     let dir = resolve_mods_dir();
-    mod_file::scan_mods(&dir)
+    scan_mods_logged(&dir)
 
         .into_iter()
 
@@ -5102,7 +5174,7 @@ fn mods_ui_feature(app: tauri::AppHandle, feature: String, mod_files_enabled: Op
         }
     }
     dirs.into_iter().any(|dir| {
-        mod_file::scan_mods(&dir).into_iter().any(|(_path, res)| match res {
+        scan_mods_logged(&dir).into_iter().any(|(_path, res)| match res {
             Ok(pkg) => pkg.meta.enabled && pkg.ui_feature(&feature),
             Err(_) => false,
         })
@@ -5149,6 +5221,28 @@ fn set_mod_enabled(file: String, enabled: bool) -> Result<(), String> {
 }
 
 /// Rebuild `runtime_patches.json` from enabled `.mod` files (or clear it when `/mods/*.mod` is off).
+/// Enable or disable many .mod files in one call (Mods tab group switches).
+/// Only files whose enabled flag actually changes are rewritten; returns the count.
+#[tauri::command]
+fn set_mods_enabled(files: Vec<String>, enabled: bool) -> Result<usize, String> {
+    let dir = resolve_mods_dir();
+    let mut changed = 0usize;
+    for file in files {
+        if file.contains('/') || file.contains('\\') || file.contains("..") {
+            return Err("invalid mod file name".to_string());
+        }
+        let path = dir.join(&file);
+        let mut pkg = mabi_pack2::mod_file::ModPackage::load(&path).map_err(|e| format!("{}: {}", file, e))?;
+        if pkg.meta.enabled != enabled {
+            pkg.meta.enabled = enabled;
+            let toml = pkg.to_toml().map_err(|e| e.to_string())?;
+            std::fs::write(&path, toml).map_err(|e| e.to_string())?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
 #[tauri::command]
 fn sync_runtime_mod_patches(mod_files_enabled: bool) -> Result<usize, String> {
     let data_dir = mabi_pack2::launcher::profile::data_dir();
@@ -5160,7 +5254,7 @@ fn sync_runtime_mod_patches(mod_files_enabled: bool) -> Result<usize, String> {
     }
     let dir = resolve_mods_dir();
     let mut patches = Vec::new();
-    for (_path, res) in mod_file::scan_mods(&dir) {
+    for (_path, res) in scan_mods_logged(&dir) {
         if let Ok(pkg) = res {
             if pkg.meta.enabled {
                 patches.extend(pkg.memory_patches);
@@ -7323,8 +7417,11 @@ fn shared_config_load(app: tauri::AppHandle) -> Result<mabi_pack2::launcher::con
     use mabi_pack2::launcher::config::Config as SharedConfig;
     let mut cfg = SharedConfig::load().map_err(|e| e.to_string())?;
     let gui_path = get_config_path(&app);
-    let mut old: serde_json::Value = fs::read_to_string(&gui_path).ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
+    let mut old: serde_json::Value = read_config_text(&gui_path).ok()
+        .and_then(|t| {
+            let cleaned = t.trim_start_matches('\u{feff}').trim();
+            if cleaned.is_empty() { None } else { serde_json::from_str(cleaned).ok() }
+        })
         .unwrap_or(serde_json::Value::Null);
     // Migrate at most once: afterwards the shared config is the only source, so
     // hooks / ignore entries the user clears there stay cleared.
@@ -10685,7 +10782,7 @@ pub fn run() {
 
             preview_loose_file, get_entry_bytes, read_loose_bytes, find_loose_texture,
 
-            get_mods_dir, detect_mod_capabilities, toggle_nps64_proxy, list_mod_files, load_mod_file, set_mod_item_enabled, set_mod_enabled, sync_runtime_mod_patches, get_mod_template, get_api_port, api_start, api_stop, nexon_login_webview, nexon_launcher_open, nexon_pipe_release, cleanup_leftovers, monitor_wait_ready, mods_ui_feature, launcher_client_windows, launcher_wait_client_windows, clear_nexon_login,
+            get_mods_dir, detect_mod_capabilities, toggle_nps64_proxy, list_mod_files, load_mod_file, set_mod_item_enabled, set_mod_enabled, set_mods_enabled, sync_runtime_mod_patches, get_mod_template, get_api_port, api_start, api_stop, nexon_login_webview, nexon_launcher_open, nexon_pipe_release, cleanup_leftovers, monitor_wait_ready, mods_ui_feature, launcher_client_windows, launcher_wait_client_windows, clear_nexon_login,
 
             validate_hook, nexon_pipe_status,
 

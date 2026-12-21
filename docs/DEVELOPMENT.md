@@ -154,11 +154,10 @@ locally to run them.
 when a `v*` tag is pushed (or by hand from the Actions tab for an existing tag):
 
 1. Fails if the tag differs from `version` in `tauri.conf.json`.
-2. `cargo test --release --lib`, then `npm ci` and `npm run tauri build` in `gui`.
-3. Uploads `mabi-patcher.exe`, `mabi-patcher-setup.exe`, `mabi-patcher-setup.msi`
-   and `mabi-pack2_batches.zip` (the tracked zip with the new exe inside).
+2. Windows job: `cargo test --release --lib`, then `npm ci` and `npm run tauri build` in `gui` (MSVC; installers are renamed into `gui/src-tauri/target/release/release/`). Uploads `mabi-patcher.exe`, `mabi-patcher-setup.exe`, `mabi-patcher-setup.msi` and `mabi-pack2_batches.zip` (the tracked zip with the new exe inside).
+   Linux job (`ubuntu-latest`, runs in parallel): builds the native CLI and GUI plus `install.sh` and attaches `mabi-patcher-gui-linux-x86_64`, `mabi-patcher-linux-x86_64` and `install.sh` once the release exists.
 4. Uses `docs/release-notes/<tag>.md` as the release text, or GitHub's
-   generated notes when that file is missing. A rerun replaces the files.
+   generated notes when that file is missing. A rerun replaces the files. The GNU/mingw target is not used by either job.
 
 ```
 scripts\set-version.bat 2.0.11

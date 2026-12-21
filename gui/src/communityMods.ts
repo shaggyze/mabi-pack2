@@ -10,7 +10,7 @@ export function setupCommunityMods(t:Translate,log:(message:string,level:'info'|
     // Resolves after the first sync, so startup can wait for its mod downloads.
     if(!isTauri())return Promise.resolve();
     const parent=document.querySelector('#mods .mods-panel');if(!parent)return Promise.resolve();
-    const section=document.createElement('details');section.className='card community-card';
+    const section=document.createElement('details');section.className='card community-card';section.open=true;
     const summary=document.createElement('summary');summary.className='card-header';summary.style.cursor='pointer';
     const heading=document.createElement('span');heading.textContent=t('community_title');
     heading.style.fontWeight='bold';

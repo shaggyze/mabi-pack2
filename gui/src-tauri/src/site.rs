@@ -308,144 +308,18 @@ fn tabs_json(app: &AppHandle) -> serde_json::Value {
 
 fn emit_tabs(app: &AppHandle) { let _ = app.emit("browser-tabs", tabs_json(app)); }
 
-// Position the Browser tab page over the main window's page area. On Windows/macOS
-// the page is a real Tauri child webview positioned with set_bounds. On Linux Tauri
-// adds child webviews to the window's default vertical GtkBox, which renders them
-// BELOW the main webview (the whole GUI). So the page is moved out of that box into
-// a page-sized GtkFixed overlay above the main webview; see linux_attach_and_place.
+// Position the Browser tab page over the main window's page area (physical pixels).
+// Tauri 2.13 / wry 0.58 creates child webviews inside a GtkFixed on Linux and
+// implements set_bounds for them, so the same call works on every platform.
 fn place_browser(wv: &tauri::Webview, x: f64, y: f64, width: f64, height: f64) {
-    #[cfg(target_os = "linux")]
-    {
-        let _ = wv.with_webview(move |pw| {
-            linux_attach_and_place(pw.inner(), x, y, width, height);
-        });
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let (pos, size) = physical(x, y, width, height);
-        let _ = wv.set_bounds(tauri::Rect { position: pos.into(), size: size.into() });
-    }
+    let (pos, size) = physical(x, y, width, height);
+    let _ = wv.set_bounds(tauri::Rect { position: pos.into(), size: size.into() });
 }
 
-/// Move a Browser tab's WebKitGTK page out of the main window's vertical box into an
-/// overlay GtkFixed and place it at (x, y, width, height) physical pixels. The first
-/// call wraps the window's existing vbox in a GtkOverlay + GtkFixed; later tabs are
-/// moved into the same fixed. Must run on the GTK main thread (with_webview does).
-#[cfg(target_os = "linux")]
-fn linux_attach_and_place(page: webkit2gtk::WebView, x: f64, y: f64, width: f64, height: f64) {
-    use gtk::prelude::*;
-    let scale = page.scale_factor().max(1) as f64;
-    let lx = (x / scale).round() as i32;
-    let ly = (y / scale).round() as i32;
-    let lw = ((width / scale).round() as i32).max(1);
-    let lh = ((height / scale).round() as i32).max(1);
-    let Some(parent) = page.parent() else { return };
-    let fixed = if let Ok(fixed) = parent.clone().downcast::<gtk::Fixed>() {
-        fixed
-    } else {
-        match linux_browser_overlay(&parent) {
-            Some(fixed) => fixed,
-            None => return,
-        }
-    };
-    let in_fixed = page.parent().map(|p| p.is::<gtk::Fixed>()).unwrap_or(false);
-    // The fixed itself sits at (lx, ly) over the page rect, so the page is at its origin.
-    if in_fixed {
-        fixed.move_(&page, 0, 0);
-    } else {
-        if let Ok(container) = parent.clone().downcast::<gtk::Container>() {
-            container.remove(&page);
-        }
-        fixed.put(&page, 0, 0);
-    }
-    fixed.set_margin_start(lx);
-    fixed.set_margin_top(ly);
-    fixed.set_size_request(lw, lh);
-    page.set_size_request(lw, lh);
-    page.set_hexpand(false);
-    page.set_vexpand(false);
-}
-
-/// Find the overlay fixed that holds a Browser tab page (its parent, or via the
-/// toplevel once it has been moved out of the vertical box).
-#[cfg(target_os = "linux")]
-fn linux_page_fixed(page: &webkit2gtk::WebView) -> Option<gtk::Fixed> {
-    use gtk::prelude::*;
-    if let Some(parent) = page.parent() {
-        if let Ok(fixed) = parent.downcast::<gtk::Fixed>() {
-            return Some(fixed);
-        }
-    }
-    page.toplevel().and_then(|t| linux_find_fixed(&t))
-}
-
-/// Show the Browser page (and the overlay fixed that carries it) and focus it.
+/// Show the Browser page and focus it.
 fn show_browser(wv: &tauri::Webview) {
-    #[cfg(target_os = "linux")]
-    {
-        let _ = wv.with_webview(|pw| {
-            use gtk::prelude::*;
-            if let Some(fixed) = linux_page_fixed(&pw.inner()) {
-                fixed.show();
-            }
-        });
-    }
     let _ = wv.show();
     let _ = wv.set_focus();
-}
-
-/// Find the Browser overlay fixed under widget, or wrap the main window's existing
-/// child (the vertical box that holds the main webview) in a GtkOverlay with one.
-#[cfg(target_os = "linux")]
-fn linux_browser_overlay(child: &gtk::Widget) -> Option<gtk::Fixed> {
-    use gtk::prelude::*;
-    let toplevel = child.toplevel()?;
-    if let Some(fixed) = linux_find_fixed(&toplevel) {
-        return Some(fixed);
-    }
-    let window = toplevel.downcast::<gtk::Window>().ok()?;
-    let main_child = window.children().into_iter().next()?;
-    if main_child.is::<gtk::Overlay>() {
-        return None; // already wrapped, but the fixed is missing
-    }
-    let overlay = gtk::Overlay::new();
-    overlay.set_widget_name("mp-browser-overlay");
-    window.remove(&main_child);
-    overlay.add(&main_child);
-    let fixed = gtk::Fixed::new();
-    fixed.set_widget_name("mp-browser-fixed");
-    // Only cover the page rectangle, never the whole window: an overlay child that
-    // spans the window would swallow clicks meant for the main page (sidebar, toolbar,
-    // logs). It is positioned/sized from the page rect in linux_attach_and_place.
-    fixed.set_halign(gtk::Align::Start);
-    fixed.set_valign(gtk::Align::Start);
-    fixed.set_hexpand(false);
-    fixed.set_vexpand(false);
-    fixed.set_size_request(1, 1);
-    fixed.hide();
-    overlay.add_overlay(&fixed);
-    window.add(&overlay);
-    overlay.show_all();
-    log::info!("[Browser] Installed GtkOverlay/GtkFixed for Browser tab pages");
-    Some(fixed)
-}
-
-#[cfg(target_os = "linux")]
-fn linux_find_fixed(widget: &gtk::Widget) -> Option<gtk::Fixed> {
-    use gtk::prelude::*;
-    if widget.widget_name() == "mp-browser-fixed" {
-        if let Ok(fixed) = widget.clone().downcast::<gtk::Fixed>() {
-            return Some(fixed);
-        }
-    }
-    if let Ok(container) = widget.clone().downcast::<gtk::Container>() {
-        for c in container.children() {
-            if let Some(f) = linux_find_fixed(&c) {
-                return Some(f);
-            }
-        }
-    }
-    None
 }
 
 /// Show `label`, hide the other tabs (all of them while the Browser tab is hidden).
@@ -525,9 +399,8 @@ pub fn open_tab(app: &AppHandle, url: tauri::Url, activate: bool) -> Result<Stri
             emit_tabs(&app_load);
         });
     let wv = window.add_child(builder, pos, size).map_err(|e| e.to_string())?;
-    // On Linux the new page was just appended to the window's vertical box (below the
-    // whole GUI). Move it into the overlay right away; show_only positions it properly
-    // when it is the active tab.
+    // Place the page over the page rectangle; show_only positions it properly when it
+    // is the active tab (hidden tabs start at 1x1).
     place_browser(
         &wv,
         rect.map(|r| r.0).unwrap_or(0.0),
@@ -589,20 +462,7 @@ pub fn browser_hide(app: AppHandle) -> Result<(), String> {
         t.visible = false;
         t.list.iter().map(|x| x.label.clone()).collect()
     };
-    #[cfg(target_os = "linux")]
-    let first = labels.first().cloned();
     for l in labels { if let Some(wv) = app.get_webview(&l) { let _ = wv.hide(); } }
-    #[cfg(target_os = "linux")]
-    if let Some(l) = first {
-        if let Some(wv) = app.get_webview(&l) {
-            let _ = wv.with_webview(|pw| {
-                use gtk::prelude::*;
-                if let Some(fixed) = linux_page_fixed(&pw.inner()) {
-                    fixed.hide();
-                }
-            });
-        }
-    }
     Ok(())
 }
 
