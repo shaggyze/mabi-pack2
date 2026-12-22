@@ -2040,10 +2040,9 @@ fn resolve_hook_program(cmd: &str, working_dir: &Path) -> String {
     let trimmed = cmd.trim_start();
     let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
     let first = &trimmed[..end];
-    if first.to_ascii_lowercase().ends_with(".exe")
-        && !first.contains('/')
-        && !first.contains(std::path::MAIN_SEPARATOR)
-    {
+    // On Linux, MAIN_SEPARATOR is '/', but Windows paths use '\', so check for both
+    let has_path_sep = first.contains('/') || first.contains('\\');
+    if first.to_ascii_lowercase().ends_with(".exe") && !has_path_sep {
         let candidates = [working_dir.join(first), working_dir.join("appdata").join(first)];
         if let Some(found) = candidates.iter().find(|p| p.is_file()) {
             let rest = &trimmed[end..];
@@ -2051,7 +2050,9 @@ fn resolve_hook_program(cmd: &str, working_dir: &Path) -> String {
             let path = found.to_string_lossy();
             #[cfg(windows)]
             {
-                return format!("{}{}{}", lead, path, rest);
+                // Quote the path when it contains spaces (cmd /C requirement).
+                let quoted_path = if path.contains(' ') { format!("\"{}\"", path) } else { path.to_string() };
+                return format!("{}{}{}", lead, quoted_path, rest);
             }
             #[cfg(not(windows))]
             {
@@ -2086,11 +2087,12 @@ fn hook_working_dir(expanded: &str, working_dir: &Path) -> PathBuf {
     if !appdata.is_dir() {
         return working_dir.to_path_buf();
     }
-    let lower = expanded.to_ascii_lowercase();
+    // Strip quotes and normalize separators for the contains check
+    let normalized = expanded.replace('"', "").replace('\\', "/").to_ascii_lowercase();
     let mentions_appdata_exe = std::fs::read_dir(&appdata).ok().is_some_and(|rd| {
         rd.flatten().any(|e| {
             let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-            name.ends_with(".exe") && e.path().is_file() && lower.contains(&name)
+            name.ends_with(".exe") && e.path().is_file() && normalized.contains(&name)
         })
     });
     if mentions_appdata_exe {
@@ -2131,7 +2133,11 @@ pub fn spawn_hook_pid(cmd: &str, profile: &str, working_dir: &Path, pid: Option<
     let mut shell = {
         use std::os::windows::process::CommandExt;
         let mut c = std::process::Command::new("cmd");
-        c.args(["/C", &expanded]).creation_flags(0x08000000); // CREATE_NO_WINDOW
+        // raw_arg so the command's own quotes reach cmd verbatim. Command::args would
+        // escape each quote as \" , which cmd cannot parse and which breaks on the
+        // drive-letter colon of a quoted path like "C:\...\Auryn.exe". /S makes cmd
+        // strip exactly the outer quote pair we add and run the rest verbatim.
+        c.raw_arg(format!("/S /C \"{}\"", expanded)).creation_flags(0x08000000); // CREATE_NO_WINDOW
         c
     };
     #[cfg(not(windows))]
@@ -2198,8 +2204,10 @@ pub fn run_hook_cmd(cmd: &str, working_dir: &Path) -> Result<String> {
     let cmd = rewrite_hook_for_wine(&cmd, &setup);
     #[cfg(windows)]
     let mut c = {
+        use std::os::windows::process::CommandExt;
         let mut c = std::process::Command::new("cmd");
-        c.args(["/C", cmd]);
+        // See spawn_hook_pid: raw_arg + /S keeps the command's quotes intact for cmd.
+        c.raw_arg(format!("/S /C \"{}\"", cmd));
         c
     };
     #[cfg(not(windows))]
