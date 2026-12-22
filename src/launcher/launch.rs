@@ -2135,7 +2135,7 @@ pub fn spawn_hook_pid(cmd: &str, profile: &str, working_dir: &Path, pid: Option<
         let mut c = std::process::Command::new("cmd");
         // raw_arg so the command's own quotes reach cmd verbatim. Command::args would
         // escape each quote as \" , which cmd cannot parse and which breaks on the
-        // drive-letter colon of a quoted path like "C:\...\Auryn.exe". /S makes cmd
+        // drive-letter colon of a quoted path like "C:\...\Companion.exe". /S makes cmd
         // strip exactly the outer quote pair we add and run the rest verbatim.
         c.raw_arg(format!("/S /C \"{}\"", expanded)).creation_flags(0x08000000); // CREATE_NO_WINDOW
         c
