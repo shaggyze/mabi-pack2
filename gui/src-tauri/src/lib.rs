@@ -922,10 +922,14 @@ fn set_portable_mode(app: tauri::AppHandle, enable: bool) -> Result<(), String> 
 
 }
 
-
+#[tauri::command]
+/// Restart the application.
+fn app_restart(app: tauri::AppHandle) -> Result<(), String> {
+    app.restart();
+    Ok(())
+}
 
 #[tauri::command]
-
 fn reset_config(app: tauri::AppHandle) {
 
     let path = get_config_path(&app);
@@ -5837,11 +5841,10 @@ async fn reset_login_cache(app: tauri::AppHandle) -> Result<usize, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let cookies = win.cookies().map(|c| c.len()).unwrap_or(0);
         win.clear_all_browsing_data().map_err(|e| e.to_string())?;
-        let profiles_dir = std::env::var("LOCALAPPDATA")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| std::path::PathBuf::from("."))
-            .join("mabi-patcher")
-            .join("webview_profiles");
+        // Linux/macOS have no LOCALAPPDATA: use an ABSOLUTE per-user dir, never `./mabi-patcher`.
+        // Relative to the cwd it collided with the `mabi-patcher` binary when the app was
+        // started from its own folder (Not a directory (os error 20)) and logins failed.
+        let profiles_dir = webview_profiles_base();
         if profiles_dir.exists() {
             let _ = std::fs::remove_dir_all(&profiles_dir);
         }
@@ -6327,6 +6330,20 @@ fn cleanup_stale_webviews_with(sys: &sysinfo::System) -> usize {
     killed
 }
 
+/// Base directory for per-profile login webview data (cookies/state of the Nexon login window).
+/// Windows: %LOCALAPPDATA%\mabi-patcher\webview_profiles. Elsewhere: an absolute per-user
+/// folder ($HOME/.local/share/mabi-patcher/webview_profiles) - never cwd-relative, because
+/// `./mabi-patcher` is the executable when the app is launched from its own directory.
+fn webview_profiles_base() -> std::path::PathBuf {
+    match std::env::var("LOCALAPPDATA") {
+        Ok(v) if !v.is_empty() => std::path::PathBuf::from(v).join("mabi-patcher").join("webview_profiles"),
+        _ => {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            std::path::PathBuf::from(home).join(".local/share/mabi-patcher/webview_profiles")
+        }
+    }
+}
+
 /// Delete login profile folders an abandoned login window left behind (older than a day: no
 /// live login window can be that old).
 #[cfg(windows)]
@@ -6736,11 +6753,12 @@ async fn nexon_login_webview(
         .chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect::<String>();
-    let webview_base = std::env::var("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join("mabi-patcher")
-        .join("webview_profiles");
+    // Windows: %LOCALAPPDATA%\mabi-patcher\webview_profiles. Linux/macOS: an ABSOLUTE
+    // per-user dir ($HOME/.local/share/mabi-patcher/webview_profiles). The old fallback
+    // was `.` (cwd), which turned into `./mabi-patcher/webview_profiles` and hit the
+    // `mabi-patcher` binary itself when the app was started from its own folder ->
+    // "Not a directory (os error 20)" and the Nexon login window never opened.
+    let webview_base = webview_profiles_base();
     if let Ok(entries) = std::fs::read_dir(&webview_base) {
         for entry in entries.flatten() {
             let p = entry.path();
@@ -10811,7 +10829,7 @@ pub fn run() {
 
             launcher_list_profiles, launcher_save_profile, launcher_delete_profile, launcher_reset_profile,
 
-            launcher_set_active_profile, launcher_load_profile, launcher_update_profile_session, launcher_restore_session,
+            launcher_set_active_profile, launcher_load_profile, launcher_update_profile_session, launcher_restore_session, app_restart,
 
             detect_launcher_profiles,
 

@@ -5876,6 +5876,7 @@ class App {
             await this.loadProfiles();
             this.setLauncherStatus(this.t("launcher_profile_reset"), "ok");
             this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_profile_reset", [profileName])}`, "info");
+            await invoke("app_restart");
         } catch (e: any) {
             this.setLauncherStatus(this.t("launcher_reset_failed", [String(e)]), "error");
             this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_profile_reset_failed", [String(e)])}`, "error");
