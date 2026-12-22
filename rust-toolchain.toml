@@ -1,0 +1,5 @@
+[toolchain]
+# Pin the rustup-managed stable toolchain so `cargo`/`tauri build` do not fall back
+# to an older system cargo (e.g. /usr/bin/cargo 1.85), which cannot parse the v4
+# Cargo.lock that current cargo writes and fails the GUI build.
+channel = "stable"
