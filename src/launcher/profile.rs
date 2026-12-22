@@ -196,6 +196,29 @@ impl Profile {
         false
     }
 
+    /// Reset (repair) the profile in place. Clears everything sign-in or
+    /// imported-launcher related so a broken/stuck profile can be repaired
+    /// without deleting and re-adding it: stored session token + full cookie
+    /// session, account fingerprint, sign-in/last-login times, the launcher it
+    /// was imported from, and the custom-server fields. Identity and launcher
+    /// configuration (id, name, email, client folder, auto-login, device tag,
+    /// created_at) are kept, so the user only has to sign in again.
+    pub fn reset(&mut self) {
+        self.account_id.clear();
+        self.session_token.clear();
+        self.session_expires_at = 0;
+        self.session_started_at = 0;
+        self.last_login_at = 0;
+        self.session = None;
+        self.imported_from.clear();
+        self.profile_type = "nexon".to_string();
+        self.login_ip.clear();
+        self.login_port = 0;
+        self.chat_ip.clear();
+        self.chat_port = 0;
+        self.is_official = true;
+    }
+
     /// External launcher this profile was imported from, if any.
     pub fn imported_source(&self) -> Option<&str> {
         if !self.imported_from.is_empty() {
@@ -458,6 +481,21 @@ pub fn delete_profile(id: &str) -> Result<bool> {
     }
     store.save()?;
     Ok(deleted)
+}
+
+/// Reset a profile in place (see [`Profile::reset`]) and drop any keychain-held
+/// session, keeping the profile itself (id, name, email, folder, auto-login,
+/// device tag). Returns an error when no profile has that id.
+pub fn reset_profile(id: &str) -> Result<()> {
+    let mut store = ProfileStore::load()?;
+    if store.get(id).is_none() {
+        return Err(anyhow!("Profile '{}' not found", id));
+    }
+    if let Some(profile) = store.get_mut(id) {
+        profile.reset();
+    }
+    crate::launcher::keystore::delete_secret(id);
+    store.save()
 }
 
 /// Load the full profile (including session token) by ID.

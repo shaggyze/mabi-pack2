@@ -7746,6 +7746,18 @@ fn launcher_delete_profile(id: String) -> Result<bool, String> {
     mabi_pack2::launcher::profile::delete_profile(&id).map_err(|e| e.to_string())
 }
 
+/// Reset (repair) a profile in place: clears its stored session / account
+/// binding / launcher-import state / custom server fields while keeping the
+/// profile's name, email, folder, auto-login and device tag. Returns the
+/// refreshed summary so the GUI can re-render without a second call.
+#[tauri::command]
+fn launcher_reset_profile(id: String) -> Result<serde_json::Value, String> {
+    mabi_pack2::launcher::profile::reset_profile(&id).map_err(|e| e.to_string())?;
+    let profile = mabi_pack2::launcher::profile::load_profile(&id).map_err(|e| e.to_string())?;
+    let summary = mabi_pack2::launcher::profile::ProfileSummary::from(&profile);
+    serde_json::to_value(summary).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn launcher_set_active_profile(id: String) -> Result<(), String> {
     mabi_pack2::launcher::profile::set_active_profile(&id).map_err(|e| e.to_string())
@@ -10797,7 +10809,7 @@ pub fn run() {
 
             launcher_check_maintenance, launcher_get_version, launcher_launch, launcher_login_otp, patch_cancel, patch_scan_cancel,
 
-            launcher_list_profiles, launcher_save_profile, launcher_delete_profile,
+            launcher_list_profiles, launcher_save_profile, launcher_delete_profile, launcher_reset_profile,
 
             launcher_set_active_profile, launcher_load_profile, launcher_update_profile_session, launcher_restore_session,
 

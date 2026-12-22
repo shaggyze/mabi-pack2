@@ -997,32 +997,18 @@ input.form-input.invalid { border-color: #f87171 !important; box-shadow: 0 0 0 1
             </div>
             <hr style="border:0;border-top:1px solid var(--border-glass);margin:12px 0;">
             <!-- Profile manager (moved from Launcher tab) -->
-            <div class="card" id="launcher-profile-card" style="margin-bottom:12px;">
-              <div class="card-header" id="launcher-profiles-header-text" data-i18n="launcher_profiles_header">Profiles</div>
+            <!-- Profile manager (moved from Launcher tab): compact — selector + action buttons on one row -->
+            <div class="card profile-card" id="launcher-profile-card" style="margin-bottom:8px;">
+              <div class="card-header profile-card-header" id="launcher-profiles-header-text" data-i18n="launcher_profiles_header">Profiles</div>
               <div class="profile-selector-row">
                 <select id="launcher-profile-select" class="form-input profile-select">
                   <option value="" data-i18n="launcher_no_profiles">— No profiles saved —</option>
                 </select>
                 <button class="tab-btn icon-btn" id="btn-profile-new" data-tooltip="tooltip_profile_new">+</button>
                 <button class="tab-btn icon-btn" id="btn-profile-edit" data-tooltip="tooltip_profile_edit">✎</button>
+                <button class="tab-btn icon-btn" id="btn-profile-reset" data-tooltip="tooltip_profile_reset">↺</button>
                 <button class="tab-btn icon-btn" id="btn-profile-delete" data-tooltip="tooltip_profile_delete">🗑</button>
               </div>
-              <!-- Detect from installed launchers -->
-              <div style="display:flex;gap:6px;align-items:center;margin-bottom:8px;">
-                <button class="tab-btn" id="btn-profile-detect" data-i18n="btn_profile_detect">Detect from installed launchers</button>
-                <span id="profile-detect-status" style="font-size:11px;color:var(--text-muted)"></span>
-              </div>
-              <!-- Detected profiles import area (hidden until detect is run) -->
-              <div id="detected-profiles-area" style="display:none;margin-bottom:8px;border:1px solid var(--border-glass);border-radius:6px;padding:8px;">
-                <div style="font-size:11px;font-weight:600;margin-bottom:6px;color:var(--text-muted)" data-i18n="launcher_detected_header">DETECTED LAUNCHERS</div>
-                <div id="detected-profiles-list"></div>
-              </div>
-              <hr style="border:0;border-top:1px solid var(--border-glass);margin:12px 0;">
-              <h4 style="margin:0 0 10px 0;" data-i18n="set_launcher_discovery">Game Discovery</h4>
-              <div style="display:flex;flex-direction:column;gap:6px;">
-                <button class="tab-btn" id="btn-launcher-installs" data-i18n="btn_check_installs">Check all installs</button>
-              </div>
-              <div id="launcher-installs-panel" class="installs-panel hidden"></div>
               <div id="launcher-profile-editor" class="hidden">
                 <div class="form-group">
                   <label id="launcher-profile-name-label-text" data-i18n="launcher_profile_name_label">Profile Name</label>
@@ -1050,6 +1036,22 @@ input.form-input.invalid { border-color: #f87171 !important; box-shadow: 0 0 0 1
                   <button class="tab-btn" id="btn-profile-cancel" data-i18n="btn_profile_cancel">Cancel</button>
                 </div>
               </div>
+              <div class="profile-detect-row">
+                <button class="tab-btn" id="btn-profile-detect" data-i18n="btn_profile_detect">Detect from installed launchers</button>
+                <span id="profile-detect-status" class="profile-detect-status"></span>
+              </div>
+              <div id="detected-profiles-area" class="profile-detected-area" style="display:none;">
+                <div class="profile-detected-title" data-i18n="launcher_detected_header">DETECTED LAUNCHERS</div>
+                <div id="detected-profiles-list"></div>
+              </div>
+            </div>
+            <!-- Game Discovery: its own compact card so the Profiles section stays together -->
+            <div class="card profile-discovery-card" id="launcher-discovery-card" style="margin-bottom:8px;">
+              <div class="card-header" data-i18n="set_launcher_discovery">Game Discovery</div>
+              <div class="profile-discovery-row">
+                <button class="tab-btn" id="btn-launcher-installs" data-i18n="btn_check_installs">Check all installs</button>
+              </div>
+              <div id="launcher-installs-panel" class="installs-panel hidden"></div>
             </div>
             <!-- Launcher servers (Server dropdown on the Launcher tab) -->
             <div class="card" id="launcher-servers-card" style="margin-bottom:12px;">

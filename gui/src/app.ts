@@ -4795,6 +4795,11 @@ class App {
     private activeProfileLoginPort: number = 0;
     private activeProfileIsOfficial: boolean = true;
     private profileEditorMode: "new" | "edit" | null = null;
+    /** Profile selected in the Settings > Launcher Profiles manager (the select box
+     *  next to + / edit / reset / delete). Those buttons act on this profile; it is
+     *  independent from the active profile used by the Launcher tab (`activeProfileId`),
+     *  so managing one account never changes which account is launched. */
+    private manageProfileId = "";
     private workerBars: Map<number, HTMLElement> = new Map();
 
     private setupLauncher() {
@@ -4842,10 +4847,11 @@ class App {
             statusEl.classList.remove("hidden");
         });
 
-        // Profile selector change (Settings > Launcher sub-tab)
+        // Profile manager selection (Settings > Launcher): picks the profile that
+        // + / edit / reset / delete act on. Changes apply to that profile; it does
+        // not change the active profile used by the Launcher tab.
         document.getElementById("launcher-profile-select")?.addEventListener("change", (e) => {
-            const id = (e.target as HTMLSelectElement).value;
-            this.selectProfile(id);
+            this.manageProfileId = (e.target as HTMLSelectElement).value;
         });
 
         // Profile quick-select on main Launcher page
@@ -4858,9 +4864,6 @@ class App {
                 return;
             }
             this.selectProfile(id);
-            // Mirror selection to settings dropdown
-            const settingsSel = document.getElementById("launcher-profile-select") as HTMLSelectElement;
-            if (settingsSel) settingsSel.value = id;
         });
         document.getElementById("btn-launcher-manage-profiles")?.addEventListener("click", () => this.openProfileManager(false));
 
@@ -4868,7 +4871,11 @@ class App {
         document.getElementById("btn-profile-detect")?.addEventListener("click", () => this.detectLauncherProfiles());
         document.getElementById("btn-profile-new")?.addEventListener("click", () => this.openProfileEditor("new"));
         document.getElementById("btn-profile-edit")?.addEventListener("click", () => {
-            if (this.activeProfileId) this.openProfileEditor("edit");
+            if (this.managedProfileId()) this.openProfileEditor("edit");
+            else this.setLauncherStatus(this.t("launcher_no_profiles"), "error");
+        });
+        document.getElementById("btn-profile-reset")?.addEventListener("click", () => {
+            if (this.managedProfileId()) this.resetManagedProfile();
             else this.setLauncherStatus(this.t("launcher_no_profiles"), "error");
         });
         document.getElementById("btn-profile-delete")?.addEventListener("click", () => this.deleteActiveProfile());
@@ -5013,6 +5020,10 @@ class App {
                 active = this.launcherProfiles.find(signedIn) || active;
             }
             if (active) this.activeProfileId = active.id;
+            // Keep the manager selection on a profile that still exists.
+            if (!this.launcherProfiles.some(p => p.id === this.manageProfileId)) {
+                this.manageProfileId = this.activeProfileId || "";
+            }
 
             this.renderProfileSelect();
             this.promptIfNoUsableProfile();
@@ -5058,11 +5069,16 @@ class App {
                 sel.appendChild(none);
                 continue;
             }
+            // Settings manager select reflects the profile being managed; the
+            // Launcher tab select reflects the active profile used to launch.
+            const selectedId = selId === "launcher-profile-select"
+                ? (this.manageProfileId || this.activeProfileId)
+                : this.activeProfileId;
             for (const p of this.launcherProfiles) {
                 const opt = document.createElement("option");
                 opt.value = p.id;
                 opt.textContent = this.profileOptionLabel(p);
-                if (p.id === this.activeProfileId) opt.selected = true;
+                if (p.id === selectedId) opt.selected = true;
                 sel.appendChild(opt);
             }
         }
@@ -5587,14 +5603,14 @@ class App {
                     if (d && !dirEl.value.trim()) dirEl.value = d;
                 });
             }
-        } else if (typed && typed.id === this.activeProfileId) {
+        } else if (typed && typed.id === this.managedProfileId()) {
             // Back on the same profile: keep everything the user already typed.
             nameEl.value = typed.name;
             emailEl.value = typed.email;
             dirEl.value = typed.clientDir;
             autoEl.checked = typed.autoLogin;
         } else {
-            const profile = this.launcherProfiles.find(p => p.id === this.activeProfileId);
+            const profile = this.launcherProfiles.find(p => p.id === this.managedProfileId());
             if (profile) {
                 nameEl.value = profile.name || "";
                 emailEl.value = profile.email || "";
@@ -5622,9 +5638,9 @@ class App {
      *  red outline as soon as the user types in it. */
     private setupProfileEditorFields() {
         const capture = () => {
-            if (this.profileEditorMode !== "edit" || !this.activeProfileId) return;
+            if (this.profileEditorMode !== "edit" || !this.managedProfileId()) return;
             this.profileEditorTyped = {
-                id: this.activeProfileId,
+                id: this.managedProfileId(),
                 name: (document.getElementById("launcher-profile-name") as HTMLInputElement).value,
                 email: (document.getElementById("launcher-profile-email") as HTMLInputElement).value,
                 clientDir: (document.getElementById("launcher-profile-client-dir") as HTMLInputElement).value,
@@ -5655,7 +5671,7 @@ class App {
         const name = nameEl.value.trim();
         let clientDir = dirEl.value.trim();
         const autoLogin = autoEl.checked;
-        const id = this.profileEditorMode === "edit" ? this.activeProfileId : null;
+        const id = this.profileEditorMode === "edit" ? this.managedProfileId() : null;
         // Servers live in the Server list now; an edited profile keeps what it stored.
         const prev = id ? this.launcherProfiles.find(p => p.id === id) : null;
         const useCustom = prev?.is_official === false;
@@ -5707,7 +5723,9 @@ class App {
                 loginIp, loginPort, chatIp, chatPort,
                 isOfficial: !useCustom,
             }) as string;
-            this.activeProfileId = newId;
+            // A new profile becomes the active one; editing keeps the active profile as-is.
+            if (id === null) this.activeProfileId = newId;
+            this.manageProfileId = newId;
             this.profileEditorTyped = null;
             (document.getElementById("launcher-client-dir") as HTMLInputElement).value = clientDir;
             // A brand-new profile forces the in-app Nexon login to sign out, so the
@@ -5808,21 +5826,59 @@ class App {
         }
     }
 
+    /** Profile selected in the Settings > Launcher Profiles manager (the select box
+     *  next to + / edit / reset / delete). Falls back to the active profile when the
+     *  manager has no selection yet. */
+    private managedProfileId(): string {
+        return this.launcherProfiles.some(p => p.id === this.manageProfileId) ? this.manageProfileId : (this.activeProfileId || "");
+    }
+
+
     private async deleteActiveProfile() {
-        if (!this.activeProfileId) return;
-        const profile = this.launcherProfiles.find(p => p.id === this.activeProfileId);
+        const targetId = this.managedProfileId();
+        if (!targetId) return;
+        const profile = this.launcherProfiles.find(p => p.id === targetId);
         if (!profile) return;
         if (!confirm(this.t("confirm_delete_profile", [profile.name]))) return;
         const profileName = profile.name;
         try {
-            await invoke("launcher_delete_profile", { id: this.activeProfileId });
-            this.activeProfileId = null;
+            await invoke("launcher_delete_profile", { id: targetId });
+            if (this.activeProfileId === targetId) this.activeProfileId = null;
+            this.manageProfileId = "";
             await this.loadProfiles();
             this.setLauncherStatus(this.t("launcher_profile_deleted"), "idle");
             this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_profile_deleted", [profileName])}`, "info");
         } catch (e: any) {
             this.setLauncherStatus(this.t("launcher_delete_failed", [String(e)]), "error");
             this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_profile_delete_failed", [String(e)])}`, "error");
+        }
+    }
+
+    /** Reset (repair) the profile selected in the Profiles manager in place: clears
+     *  its stored session, account binding, launcher-import state and custom server
+     *  fields while keeping its name, email, folder, auto-login and device tag, so it
+     *  does not have to be deleted and re-added. */
+    private async resetManagedProfile() {
+        const targetId = this.managedProfileId();
+        if (!targetId) return;
+        const profile = this.launcherProfiles.find(p => p.id === targetId);
+        if (!profile) return;
+        if (!confirm(this.t("confirm_reset_profile", [profile.name]))) return;
+        const profileName = profile.name;
+        try {
+            await invoke("launcher_reset_profile", { id: targetId });
+            if (this.activeProfileId === targetId) {
+                this.launcherSession = null;
+                this.updateLauncherUI(false);
+            }
+            this.noAutologinToken.add(targetId);
+            this.manageProfileId = targetId;
+            await this.loadProfiles();
+            this.setLauncherStatus(this.t("launcher_profile_reset"), "ok");
+            this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_profile_reset", [profileName])}`, "info");
+        } catch (e: any) {
+            this.setLauncherStatus(this.t("launcher_reset_failed", [String(e)]), "error");
+            this.log(`${this.t("log_tag_launcher")} ${this.t("log_launcher_profile_reset_failed", [String(e)])}`, "error");
         }
     }
 
